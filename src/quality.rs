@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const VERSION: u32 = 1;
 pub const MAX_INPUT: u64 = 1_048_576;
 
+mod complexity;
 mod coverage;
 mod delta;
 mod source;
@@ -37,6 +38,7 @@ pub fn evaluate(
                 reason: None,
                 files: vec![],
                 coverage: None,
+                evidence: None,
             }
         } else {
             match p.id.as_str() {
@@ -66,7 +68,7 @@ pub fn evaluate(
                     };
                     source::outcome(p, input)
                 }
-                _ => source::rust(root, p),
+                _ => source::metric(root, p),
             }
         };
         metrics.push(metric);
@@ -117,6 +119,12 @@ pub fn validate_report(report: &Report) -> Result<(), String> {
                 .any(|f| !relative_path(f) || excluded(f, &p.exclusions))
             || m.files.len() > 4096
             || m.files.iter().collect::<BTreeSet<_>>().len() != m.files.len()
+            || m.evidence.as_ref().is_some_and(|e| {
+                m.value.is_none()
+                    || !m.files.contains(&e.file)
+                    || !(1..=source::MAX_BYTES).contains(&e.line)
+                    || matches!(p.id.as_str(), "lcov-line-coverage" | "new-findings")
+            })
             || m.reason
                 .as_ref()
                 .is_some_and(|s| s.len() > 128 || s.chars().any(char::is_control))
@@ -179,13 +187,10 @@ pub fn source_metric(root: &Path, policy: &Policy) -> Result<Metric, String> {
         metrics: vec![policy.clone()],
     }
     .validate()?;
-    if !matches!(
-        policy.id.as_str(),
-        "rust-function-lines" | "rust-duplicate-blocks"
-    ) {
+    if matches!(policy.id.as_str(), "lcov-line-coverage" | "new-findings") {
         return Err("not a source metric".into());
     }
-    Ok(source::rust(root, policy))
+    Ok(source::metric(root, policy))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,13 +245,19 @@ pub struct Config {
 }
 impl Config {
     pub fn validate(&self) -> Result<(), String> {
-        if self.version != VERSION || self.metrics.is_empty() || self.metrics.len() > 4 {
+        if self.version != VERSION || self.metrics.is_empty() || self.metrics.len() > 8 {
             return Err("invalid quality config version or metric count".into());
         }
         let mut ids = BTreeSet::new();
         for p in &self.metrics {
             let expected = match p.id.as_str() {
-                "rust-function-lines" => ("lines", Comparison::Maximum),
+                "rust-function-lines" | "source-trailing-whitespace" => {
+                    ("lines", Comparison::Maximum)
+                }
+                "source-line-length" => ("characters", Comparison::Maximum),
+                "rust-cyclomatic-complexity" | "rust-cognitive-complexity" => {
+                    ("points", Comparison::Maximum)
+                }
                 "rust-duplicate-blocks" => ("blocks", Comparison::Maximum),
                 "lcov-line-coverage" => ("basis-points", Comparison::Minimum),
                 "new-findings" => ("findings", Comparison::Maximum),
@@ -298,6 +309,11 @@ pub struct Coverage {
     pub total_lines: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evidence {
+    pub file: String,
+    pub line: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metric {
     pub policy: Policy,
     pub value: Option<u64>,
@@ -305,6 +321,8 @@ pub struct Metric {
     pub reason: Option<String>,
     pub files: Vec<String>,
     pub coverage: Option<Coverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Baseline {

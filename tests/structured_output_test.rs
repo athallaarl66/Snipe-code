@@ -131,6 +131,7 @@ fn canary_envelope() -> snipe_code::history::ScanEnvelope {
             low: 0,
             highest_severity: Some(severity.to_string()),
             policy_failed: true,
+            security_gate: None,
         },
     }
 }
@@ -303,6 +304,35 @@ fn scan_json_is_read_only_and_export_requires_versioned_input() {
         fixture.path(),
     ]);
     assert_eq!(bad_status, Some(3));
+}
+
+#[test]
+fn inconsistent_summary_cannot_be_saved_or_exported() {
+    use snipe_code::history::{HistoryStore, read_scan};
+    let fixture = Fixture::new("bad-summary");
+    let mut store = HistoryStore::open_in(&fixture.dir.join("data")).unwrap();
+    for field in ["high", "highest_severity", "policy_failed"] {
+        let mut envelope = canary_envelope();
+        match field {
+            "high" => envelope.result.high = 0,
+            "highest_severity" => envelope.result.highest_severity = None,
+            _ => envelope.result.policy_failed = false,
+        }
+        assert!(store.save(&envelope).is_err(), "{field}");
+        let input = fixture.write("tampered.json", &serde_json::to_string(&envelope).unwrap());
+        assert!(read_scan(&input).is_err(), "{field}");
+        let (_, _, status) = run(&[
+            "export",
+            input.to_str().unwrap(),
+            "--format",
+            "md",
+            "--output",
+            fixture.path(),
+        ]);
+        assert_eq!(status, Some(3));
+        assert!(!fixture.dir.join("Audit_Report.md").exists());
+    }
+    assert!(store.list().unwrap().is_empty());
 }
 
 #[test]
@@ -495,9 +525,36 @@ fn scan_history_is_opt_in_and_supports_list_show_export_delete() {
     assert_eq!(fs::read_to_string(&output).unwrap(), shown);
     assert!(!exported.contains("12345"));
 
-    let (deleted, stderr, status) =
-        run_with_data_dir(&["history", "delete", project_id], &data_dir);
+    let preview = || {
+        let (text, stderr, status) =
+            run_with_data_dir(&["history", "delete", project_id, "--dry-run"], &data_dir);
+        assert_eq!(status, Some(0), "{stderr}");
+        assert!(text.contains(project_id));
+        text.split_once("--confirm ").unwrap().1.trim().to_string()
+    };
+    let first = preview();
+    let (_, _, status) = run_with_data_dir(&["history", "delete", project_id], &data_dir);
+    assert_ne!(status, Some(0));
+    assert_eq!(first, preview());
+    let (_, _, status) = run_with_data_dir(&["scan", fixture.path(), "--save"], &data_dir);
+    assert_eq!(status, Some(0));
+    let delete = |token: &str| {
+        run_with_data_dir(
+            &["history", "delete", project_id, "--confirm", token],
+            &data_dir,
+        )
+    };
+    assert_ne!(delete(&first).2, Some(0));
+    assert_eq!(
+        run_with_data_dir(&["history", "list"], &data_dir)
+            .0
+            .lines()
+            .count(),
+        2
+    );
+    let (deleted, stderr, status) = delete(&preview());
     assert_eq!(status, Some(0), "{deleted} {stderr}");
+    assert!(deleted.contains("Deleted 2 scan run(s)"));
     let (listed, stderr, status) = run_with_data_dir(&["history", "list"], &data_dir);
     assert_eq!(status, Some(0), "{stderr}");
     assert!(listed.is_empty());

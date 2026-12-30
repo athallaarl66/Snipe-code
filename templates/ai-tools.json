@@ -63,6 +63,14 @@
           "name": "snipe-test",
           "description": "Author tests with explicit approval.",
           "kind": "command"
+        },
+        {
+          "path": ".claude/commands/{name}.md",
+          "format": "command",
+          "template": "workflow-triage",
+          "name": "snipe-triage",
+          "description": "Triage saved findings with explicit approval.",
+          "kind": "command"
         }
       ]
     },
@@ -130,6 +138,14 @@
           "name": "snipe-test",
           "description": "Author tests with explicit approval.",
           "kind": "command"
+        },
+        {
+          "path": ".opencode/commands/{name}.md",
+          "format": "command",
+          "template": "workflow-triage",
+          "name": "snipe-triage",
+          "description": "Triage saved findings with explicit approval.",
+          "kind": "command"
         }
       ]
     },
@@ -189,6 +205,14 @@
           "template": "workflow-test",
           "name": "snipe-test",
           "description": "Author tests with explicit approval.",
+          "kind": "workflow"
+        },
+        {
+          "path": ".agents/workflows/{name}.md",
+          "format": "command",
+          "template": "workflow-triage",
+          "name": "snipe-triage",
+          "description": "Triage saved findings with explicit approval.",
           "kind": "workflow"
         }
       ]

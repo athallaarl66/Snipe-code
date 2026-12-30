@@ -2,8 +2,28 @@ use std::fs::{self, OpenOptions};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-const SKILL: &str = include_str!("../templates/global-snipe-code-skill.md");
-pub const HELP: &str = "Usage: snipe-code skill [<claude|opencode|codex|hermes|cursor|github-copilot|windsurf|antigravity|gemini-cli> [--install]]\nWithout --install, preview only. --install creates the displayed skill without overwriting.\nWith no arguments, choose an agent interactively. Hermes requires HERMES_HOME for the intended profile.";
+/// One focused skill per task, so an agent loads only what it needs. The safety
+/// rules are appended from one file so the copies cannot drift apart.
+macro_rules! skill {
+    ($name:literal, $file:literal) => {
+        (
+            $name,
+            concat!(
+                include_str!($file),
+                "\n",
+                include_str!("../templates/skills/safety.md")
+            ),
+        )
+    };
+}
+pub(crate) const SKILLS: &[(&str, &str)] = &[
+    skill!("snipe-code", "../templates/global-snipe-code-skill.md"),
+    skill!("snipe-code-audit", "../templates/skills/audit.md"),
+    skill!("snipe-code-triage", "../templates/skills/triage.md"),
+    skill!("snipe-code-verify", "../templates/skills/verify.md"),
+    skill!("snipe-code-quality", "../templates/skills/quality.md"),
+];
+pub const HELP: &str = "Usage: snipe-code skill [<claude|opencode|codex|hermes|cursor|github-copilot|windsurf|antigravity|gemini-cli> [--install]]\nWithout --install, preview only. --install creates the displayed skills that are missing, without overwriting.\nWith no arguments, choose an agent interactively. Hermes requires HERMES_HOME for the intended profile.";
 
 const AGENTS: &[&str] = &[
     "claude",
@@ -19,10 +39,11 @@ const AGENTS: &[&str] = &[
 
 fn install(
     root: &Path,
+    name: &str,
     write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     fs::create_dir_all(root)?;
-    let dir = root.join("snipe-code");
+    let dir = root.join(name);
     fs::create_dir(&dir)?;
     let file = dir.join("SKILL.md");
     let mut output = match OpenOptions::new().write(true).create_new(true).open(&file) {
@@ -36,6 +57,18 @@ fn install(
     // A failed write may leave a partial file. Keep it: deleting by pathname could
     // remove another process's replacement or edits instead.
     write(&mut output)
+}
+
+/// Compares an installed skill with the embedded one; its content is never printed.
+fn status(dir: &Path, file: &Path, skill: &str) -> &'static str {
+    match fs::read_to_string(file) {
+        Ok(text) if text.replace("\r\n", "\n") == skill.replace("\r\n", "\n") => {
+            "matches this version"
+        }
+        Ok(_) => "differs from this version; install keeps it, remove it yourself to reinstall",
+        Err(_) if dir.symlink_metadata().is_ok() => "directory exists but SKILL.md is unreadable",
+        Err(_) => "not installed",
+    }
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -128,24 +161,38 @@ pub fn run(args: &[String]) -> i32 {
         "gemini-cli" => base.join(".gemini/skills"),
         _ => unreachable!(),
     };
-    let dir = root.join("snipe-code");
-    let file = dir.join("SKILL.md");
-    println!("Agent: {agent}\nSkill: {}", file.display());
+    println!("Agent: {agent}");
+    let (mut installed, mut failed) = (0, false);
+    for (name, skill) in SKILLS {
+        let dir = root.join(name);
+        let file = dir.join("SKILL.md");
+        println!("Skill: {}", file.display());
+        if args.len() == 1 {
+            println!("Status: {}", status(&dir, &file, skill));
+        } else if dir.symlink_metadata().is_ok() {
+            println!("Kept: {}", status(&dir, &file, skill));
+        } else {
+            match install(&root, name, |output| output.write_all(skill.as_bytes())) {
+                Ok(()) => installed += 1,
+                Err(e) => {
+                    eprintln!("Installation failed for {name}: {e}");
+                    failed = true;
+                }
+            }
+        }
+    }
     if args.len() == 1 {
         println!(
-            "Preview only; pass --install to create this skill. Existing skill directories are never overwritten."
+            "Preview only; pass --install to create the missing skills. Existing skill directories are never overwritten."
         );
-        return 0;
-    }
-    let result = install(&root, |output| output.write_all(SKILL.as_bytes()));
-    match result {
-        Ok(()) => {
-            println!("Installed.");
-            0
-        }
-        Err(e) => {
-            eprintln!("Installation failed; existing skill directories are not overwritten: {e}");
-            3
-        }
+        0
+    } else if failed || installed == 0 {
+        eprintln!(
+            "Nothing new installed or installation failed; existing skills are not overwritten."
+        );
+        3
+    } else {
+        println!("Installed {installed} skill(s).");
+        0
     }
 }

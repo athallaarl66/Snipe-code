@@ -6,6 +6,32 @@ use std::{
 };
 
 struct Fixture(PathBuf);
+
+#[test]
+fn explicit_project_keys_are_portable_and_not_stored_verbatim() {
+    let first = Fixture::new();
+    let second = Fixture::new();
+    let run = |root: &Fixture, key: &str| {
+        Command::new(env!("CARGO_BIN_EXE_snipe-code"))
+            .current_dir(&root.0)
+            .args(["scan", "--json", "--project-key", key])
+            .output()
+            .unwrap()
+    };
+    let id = |root: &Fixture, key: &str| {
+        let out = run(root, key);
+        assert!(out.status.success());
+        serde_json::from_slice::<history::ScanEnvelope>(&out.stdout)
+            .unwrap()
+            .result
+            .project_id
+    };
+    let key = "team.demo";
+    assert_ne!(id(&first, key), key);
+    assert_eq!(id(&first, key), id(&second, key));
+    assert_ne!(id(&first, key), id(&second, "team.other"));
+    assert_eq!(run(&first, "../other").status.code(), Some(2));
+}
 impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!(
@@ -19,17 +45,11 @@ impl Fixture {
         fs::write(self.0.join(path), text).unwrap();
     }
     fn scan(&self) -> history::ScanEnvelope {
-        let mut envelope = history::ScanEnvelope::from_audit(
+        history::ScanEnvelope::from_audit(
             &self.0,
             audit::run_audit_scan(self.0.to_str().unwrap()).unwrap(),
         )
-        .unwrap();
-        // Synthetic evaluated-scope fixture; real legacy heuristic scope stays unknown.
-        envelope.result.evaluated_rule_groups = vec![history::RuleStatus {
-            rule_group: "fixture-reviewed".into(),
-            status: "evaluated".into(),
-        }];
-        envelope
+        .unwrap()
     }
     fn git(&self, args: &[&str]) -> String {
         let result = Command::new("git")
@@ -107,6 +127,67 @@ fn config(metrics: Vec<Policy>) -> Config {
 }
 
 #[test]
+fn shifted_finding_does_not_claim_a_fix_or_a_new_issue() {
+    let f = Fixture::repo();
+    let hit = include_str!("fixtures/sast/rust/shell-tainted.rs");
+    f.write("a.rs", hit);
+    let base = f.scan();
+    f.write("a.rs", &format!("\n{hit}"));
+    let current = f.scan();
+    let delta = compare(&f.0, &current, Some(&base), Some("HEAD"));
+    assert_eq!(delta.state, State::Unknown);
+    assert!(delta.new.is_empty() && delta.resolved.is_empty());
+}
+
+#[test]
+fn cli_compares_real_scans_and_blocks_incomplete_scope() {
+    let f = Fixture::repo();
+    let config = config(vec![policy("new-findings", "findings", 0)]);
+    f.write("config.json", &serde_json::to_string(&config).unwrap());
+    let scan = f.cli(&["scan", "--json"]);
+    assert!(scan.status.success());
+    f.write("base.json", std::str::from_utf8(&scan.stdout).unwrap());
+    let compare = || {
+        f.cli(&[
+            "quality",
+            "--config",
+            "config.json",
+            "--baseline",
+            "base.json",
+            "--base-ref",
+            "HEAD",
+            "--json",
+        ])
+    };
+    let same = compare();
+    assert_eq!(
+        same.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&same.stdout)
+    );
+    f.write("a.rs", include_str!("fixtures/sast/rust/shell-tainted.rs"));
+    let added = compare();
+    assert_eq!(added.status.code(), Some(1));
+    let report: history::ScanEnvelope = serde_json::from_slice(&added.stdout).unwrap();
+    assert_eq!(report.result.quality.unwrap().delta.unwrap().new.len(), 1);
+    f.write("app.ts", "export const n = 1;");
+    let partial = compare();
+    assert_eq!(partial.status.code(), Some(3));
+    let report: history::ScanEnvelope = serde_json::from_slice(&partial.stdout).unwrap();
+    assert!(
+        report
+            .result
+            .quality
+            .unwrap()
+            .delta
+            .unwrap()
+            .resolved
+            .is_empty()
+    );
+}
+
+#[test]
 fn baseline_reference_persists_exact_metadata_and_old_envelope_still_reads() {
     let f = Fixture::repo();
     let base = f.scan();
@@ -167,7 +248,7 @@ fn delta_stable_new_resolved_and_version_mismatch() {
     let new = compare(&f.0, &base, Some(&current), Some("HEAD"));
     assert_eq!(new.new.len(), base.result.findings.len());
     current = base.clone();
-    current.result.rule_version = "heuristic-2".into();
+    current.result.rule_version = "different-heuristic-version".into();
     let unknown = compare(&f.0, &current, Some(&base), Some("HEAD"));
     assert_eq!(unknown.state, State::Unknown);
     assert!(unknown.resolved.is_empty());

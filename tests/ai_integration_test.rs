@@ -704,6 +704,7 @@ fn every_agent_has_exact_artifacts_and_types() {
                 (".claude/commands/snipe-audit.md", "command"),
                 (".claude/commands/snipe-verify.md", "command"),
                 (".claude/commands/snipe-test.md", "command"),
+                (".claude/commands/snipe-triage.md", "command"),
             ],
         ),
         (
@@ -721,6 +722,7 @@ fn every_agent_has_exact_artifacts_and_types() {
                 (".opencode/commands/snipe-audit.md", "command"),
                 (".opencode/commands/snipe-verify.md", "command"),
                 (".opencode/commands/snipe-test.md", "command"),
+                (".opencode/commands/snipe-triage.md", "command"),
             ],
         ),
         (
@@ -733,6 +735,7 @@ fn every_agent_has_exact_artifacts_and_types() {
                 (".agents/workflows/snipe-audit.md", "workflow"),
                 (".agents/workflows/snipe-verify.md", "workflow"),
                 (".agents/workflows/snipe-test.md", "workflow"),
+                (".agents/workflows/snipe-triage.md", "workflow"),
             ],
         ),
         (
@@ -778,7 +781,7 @@ fn task_workflows_have_exact_paths_and_scoped_safety() {
     ] {
         let plan = ai_tools::plan(&tools, &selection(&[id])).unwrap();
         let entries: Vec<_> = plan.artifacts.iter().filter(|a| a.kind == kind).collect();
-        let expected: Vec<_> = ["audit", "verify", "test"]
+        let expected: Vec<_> = ["audit", "verify", "test", "triage"]
             .iter()
             .map(|n| format!("{root}/snipe-{n}.md"))
             .collect();
@@ -812,6 +815,10 @@ fn task_workflows_have_exact_paths_and_scoped_safety() {
             }
             if artifact.path.ends_with("snipe-verify.md") {
                 assert!(artifact.content.contains("snipe-code verify ."));
+            }
+            if artifact.path.ends_with("snipe-triage.md") {
+                assert!(artifact.content.contains("snipe-code scan . --json"));
+                assert!(artifact.content.contains("snipe-code issues sync"));
             }
             if artifact.path.ends_with("snipe-test.md") {
                 assert!(artifact.content.contains("snipe-code verify --only test"));

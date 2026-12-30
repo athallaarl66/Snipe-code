@@ -198,6 +198,57 @@ fn invalid_timestamps_and_unicode_pointer_are_unknown() {
 }
 
 #[test]
+fn security_gate_distinguishes_execution_findings_and_missing_evidence() {
+    let f = Fixture::new();
+    let run = |scope: &str, expected: i32, state: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_snipe-code"))
+            .current_dir(&f.0)
+            .args(["scan", "--json", "--snapshot", "cache", "--gate", scope])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(data["result"]["security_gate"]["scope"], scope);
+        assert_eq!(data["result"]["security_gate"]["state"], state);
+        assert!(!f.0.join("data").exists());
+    };
+    f.lock(graph());
+    run("all", 4, "unknown");
+    fs::write(f.0.join("main.rs"), "fn main() {}").unwrap();
+    run("source", 0, "pass");
+    fs::write(f.0.join(".env.local"), [0xff]).unwrap();
+    run("source", 4, "unknown");
+    fs::remove_file(f.0.join(".env.local")).unwrap();
+    fs::write(f.0.join("app.ts"), "export const n = 1;").unwrap();
+    run("source", 4, "unknown");
+    sca::refresh(&f.0, &f.cache(), true, fake, 100).unwrap();
+    run("dependencies", 4, "unknown");
+    sca::refresh(&f.0, &f.cache(), true, fake, sca::now()).unwrap();
+    run("dependencies", 1, "fail");
+    run("all", 1, "fail");
+    sca::refresh(
+        &f.0,
+        &f.cache(),
+        true,
+        |_, _| Ok(b"{}".to_vec()),
+        sca::now(),
+    )
+    .unwrap();
+    run("dependencies", 0, "pass");
+    fs::write(
+        f.0.join("main.rs"),
+        include_str!("fixtures/sast/rust/shell-tainted.rs"),
+    )
+    .unwrap();
+    run("source", 1, "fail");
+}
+
+#[test]
 fn cli_offline_snapshot_history_and_consent() {
     use std::process::{Command, Stdio};
     let f = Fixture::new();

@@ -21,6 +21,157 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn source_standards_count_unicode_and_trailing_lines_across_supported_languages() {
+    let f = Fixture::new();
+    let extensions = [
+        "php", "vue", "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "go", "rs", "py", "cs",
+        "java",
+    ];
+    for ext in extensions {
+        f.write(&format!("src/code.{ext}"), "é中🙂\r\nx \t\r\n");
+    }
+    for path in [
+        "vendor/a.php",
+        "node_modules/a.js",
+        "target/a.rs",
+        "dist/a.vue",
+        "src/gen/a.ts",
+        "README.md",
+    ] {
+        f.write(path, "ignored file \n");
+    }
+    f.write("src/genuine/app.vue", "\nabcdef\n");
+    let mut length = policy("source-line-length", "characters", 6);
+    length.exclusions.push("src/gen".into());
+    let m = source_metric(&f.0, &length).unwrap();
+    assert_eq!(m.files.len(), extensions.len() + 1);
+    assert_eq!(m.value, Some(6));
+    assert_eq!(m.state, State::Pass);
+    assert_eq!(
+        serde_json::to_value(&m).unwrap()["evidence"],
+        json!({"file":"src/genuine/app.vue","line":2})
+    );
+    length.exclusions.push("src/genuine/app.vue".into());
+    length.threshold = 2;
+    let m = source_metric(&f.0, &length).unwrap();
+    assert_eq!(m.value, Some(3));
+    assert_eq!(m.state, State::Fail);
+    let mut trailing = policy("source-trailing-whitespace", "lines", 0);
+    trailing.exclusions = length.exclusions;
+    let m = source_metric(&f.0, &trailing).unwrap();
+    assert_eq!(m.value, Some(extensions.len() as u64));
+    assert_eq!(m.state, State::Fail);
+    assert_eq!(
+        serde_json::to_value(&m).unwrap()["evidence"],
+        json!({"file":"src/code.cjs","line":2})
+    );
+}
+
+#[test]
+fn unsupported_or_unreadable_inputs_never_produce_partial_passes() {
+    let f = Fixture::new();
+    let mut p = policy("source-line-length", "characters", 120);
+    f.write("README.md", "ignored");
+    assert_eq!(source_metric(&f.0, &p).unwrap().state, State::Unknown);
+    f.write("a.go", "package main");
+    f.write("b.js", &"x".repeat(262_145));
+    let m = source_metric(&f.0, &p).unwrap();
+    assert_eq!(m.state, State::Unknown);
+    assert!(m.value.is_none() && m.evidence.is_none() && m.files.is_empty());
+    p.exclusions.push("b.js".into());
+    assert_eq!(source_metric(&f.0, &p).unwrap().state, State::Pass);
+    std::fs::write(f.0.join("a.go"), [0xff]).unwrap();
+    p.unknown = Missing::Fail;
+    assert_eq!(source_metric(&f.0, &p).unwrap().state, State::Fail);
+}
+
+#[test]
+fn rust_complexity_scores_the_most_complex_function_and_reports_its_location() {
+    let f = Fixture::new();
+    f.write("a.rs", "fn simple() { let note = \"if && while\"; }\n");
+    f.write(
+        "src/b.rs",
+        "impl A {\n  fn check(a: bool, b: bool, c: bool) {\n    if a && b && c {\n      for n in 0..5 { if n > 2 { break; } }\n    } else if b { return; } else { return; }\n  }\n}",
+    );
+    // Base 1 + two ifs in the chain + two && + for + nested if.
+    for (id, expected, simple) in [
+        ("rust-cyclomatic-complexity", 7, 1),
+        // if 1 + one && run + for 2 + if 3 + else-if 1 + else 1.
+        ("rust-cognitive-complexity", 9, 0),
+    ] {
+        let mut p = policy(id, "points", expected);
+        let m = source_metric(&f.0, &p).unwrap();
+        assert_eq!(m.value, Some(expected), "{id}");
+        assert_eq!(m.state, State::Pass);
+        assert_eq!(
+            serde_json::to_value(&m).unwrap()["evidence"],
+            json!({"file":"src/b.rs","line":2})
+        );
+        p.threshold -= 1;
+        assert_eq!(source_metric(&f.0, &p).unwrap().state, State::Fail);
+        p.exclusions.push("src".into());
+        assert_eq!(source_metric(&f.0, &p).unwrap().value, Some(simple));
+    }
+}
+
+#[test]
+fn rust_complexity_keeps_nested_bodies_separate_and_counts_match_alternatives() {
+    let f = Fixture::new();
+    f.write(
+        "lib.rs",
+        "mod helpers;\ntrait T { fn check() { if flag { return; } } }",
+    );
+    f.write(
+        "helpers.rs",
+        r#"
+fn outer() {
+    fn inner() { if cond { return; } }
+    let next = |item| {
+        let Some(n) = item else { return None };
+        match n {
+            0 => None,
+            1 if a || b && c => Some(load()?),
+            _ => { while enabled { work(); } None }
+        }
+    };
+    if enabled { next(None); }
+}
+"#,
+    );
+    for (id, expected) in [
+        // Base, let-else, two alternatives, guard, ||, &&, ?, while.
+        ("rust-cyclomatic-complexity", 9),
+        // Let-else, match, guard, ||, &&, nested while.
+        ("rust-cognitive-complexity", 7),
+    ] {
+        let m = source_metric(&f.0, &policy(id, "points", expected)).unwrap();
+        assert_eq!(m.value, Some(expected));
+        assert_eq!(m.evidence.unwrap().line, 4);
+    }
+}
+
+#[test]
+fn rust_complexity_needs_valid_bodies_and_a_supported_corpus() {
+    let f = Fixture::new();
+    let mut p = policy("rust-cyclomatic-complexity", "points", 10);
+    for source in [
+        "trait T { fn check(); }",
+        "fn broken(",
+        "generate!(); fn f() {}",
+    ] {
+        f.write("lib.rs", source);
+        let m = source_metric(&f.0, &p).unwrap();
+        assert_eq!(m.state, State::Unknown);
+        assert!(m.reason.is_some() && m.evidence.is_none());
+    }
+    f.write("lib.rs", "fn f() {}");
+    f.write("web/page.vue", "<template/>");
+    assert_eq!(source_metric(&f.0, &p).unwrap().state, State::Unknown);
+    p.exclusions.push("web".into());
+    assert_eq!(source_metric(&f.0, &p).unwrap().value, Some(1));
+}
+
+#[test]
 fn function_line_golden_boundaries_exclusions_and_unknown() {
     let f = Fixture::new();
     f.write("src/main.rs", "fn main() {\n let x = 1;\n}\n");
@@ -130,6 +281,30 @@ fn duplicate_blocks_golden_comments_literals_and_exclusions() {
     assert_eq!(source_metric(&f.0, &p).unwrap().value, Some(0));
     f.write("b.rs", "fn broken(");
     assert_eq!(source_metric(&f.0, &p).unwrap().state, State::Unknown);
+}
+
+#[test]
+fn coverage_checks_highest_line_even_when_records_are_out_of_order() {
+    let f = Fixture::new();
+    f.write("a.rs", &"// line\r\n".repeat(4096));
+    let p = policy("lcov-line-coverage", "basis-points", 5000);
+    let report = f.0.join("lcov.info");
+    let mut text = String::from("SF:a.rs\n");
+    for line in (1..=4096).rev() {
+        text.push_str(&format!("DA:{line},{}\n", line % 2));
+    }
+    text.push_str("end_of_record\n");
+    f.write("lcov.info", &text);
+    let metric = coverage_metric(&f.0, &p, Some(&report)).unwrap();
+    assert_eq!(metric.value, Some(5000));
+    assert_eq!(metric.coverage.unwrap().total_lines, 4096);
+    f.write("lcov.info", &text.replace("DA:4096,", "DA:4097,"));
+    let invalid = coverage_metric(&f.0, &p, Some(&report)).unwrap();
+    assert_eq!(invalid.state, State::Unknown);
+    assert_eq!(
+        invalid.reason.as_deref(),
+        Some("LCOV line outside source file")
+    );
 }
 
 #[test]

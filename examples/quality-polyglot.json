@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "enabled": true,
+  "metrics": [
+    {
+      "id": "source-line-length",
+      "version": 1,
+      "unit": "characters",
+      "required": true,
+      "comparison": "maximum",
+      "threshold": 120,
+      "unknown": "unknown",
+      "exclusions": ["src/generated"]
+    },
+    {
+      "id": "source-trailing-whitespace",
+      "version": 1,
+      "unit": "lines",
+      "required": true,
+      "comparison": "maximum",
+      "threshold": 0,
+      "unknown": "unknown",
+      "exclusions": ["src/generated"]
+    }
+  ]
+}
