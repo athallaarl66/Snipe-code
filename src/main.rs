@@ -890,7 +890,7 @@ OPTIONS
     --version        Show the compiled version
 
 EXAMPLES
-    snipe-code                          Open the interactive launcher
+    snipe-code                          Open the full-screen interface (? for its guide)
     snipe-code new --dry-run            Preview project files
     snipe-code new --ai-tools none --name demo --json
     snipe-code analyze . --json         Read-only project report
