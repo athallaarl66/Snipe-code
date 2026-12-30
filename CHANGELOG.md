@@ -1,12 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 ### Added
 
-- Full-screen offline interface for the CLI commands, built on ratatui.
+- Full-screen offline interface for the CLI commands, built on ratatui, with mouse support, action search, and cancellable runs.
 - Optional `scan --gate`, dependency inventory with CycloneDX SBOM, issue tracking, offline HTML dashboard, SARIF export, and `--project-key`.
 - Five focused global agent skills and a `snipe-triage` agent workflow.
+- A guide inside the interface (`?`), a purpose and result line for every action, a
+  recorded demo, and tutorials in the README.
 
 ### Changed
 
