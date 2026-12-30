@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Full-screen offline interface for the CLI commands, built on ratatui.
+- Optional `scan --gate`, dependency inventory with CycloneDX SBOM, issue tracking, offline HTML dashboard, SARIF export, and `--project-key`.
+- Five focused global agent skills and a `snipe-triage` agent workflow.
+
+### Changed
+
+- Rule version is `heuristic-3`. Comparisons with scans saved under an earlier rule version report `unknown`, and `issues sync` can open a second issue for the same defect.
+- `history delete` requires a preview token.
+
+### Fixed
+
+- Fewer false positives and negatives in the PHP, Go, TypeScript and Vue line heuristics. `.mjs`, `.cjs`, `.mts` and `.cts` files are now scanned.
+
 ## 0.6.1
 
 ### Added
