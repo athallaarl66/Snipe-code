@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::audit::{AuditResult, Finding};
 
 pub const SCHEMA_VERSION: u32 = 2;
-pub const RULE_VERSION: &str = "heuristic-1";
+pub const RULE_VERSION: &str = "heuristic-3";
 const FINGERPRINT_VERSION: u32 = 1;
 const MIGRATION_VERSION: i64 = 1;
 
@@ -36,6 +36,8 @@ pub struct ScanResult {
     pub low: usize,
     pub highest_severity: Option<String>,
     pub policy_failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_gate: Option<crate::security::Gate>,
     #[serde(default)]
     pub sast: Vec<crate::sast::SastReport>,
     #[serde(default)]
@@ -109,7 +111,7 @@ impl ScanEnvelope {
                     .iter()
                     .map(|scope| redact_scope(&root, scope))
                     .collect(),
-                evaluated_rule_groups: rule_statuses(&audit.evaluated_rule_groups),
+                evaluated_rule_groups: rule_statuses(&audit.evaluated_rule_groups, &audit.sast),
                 exclusions: audit.exclusions,
                 findings,
                 high: audit.high,
@@ -117,6 +119,7 @@ impl ScanEnvelope {
                 low: audit.low,
                 highest_severity: audit.highest_severity,
                 policy_failed: audit.policy_failed,
+                security_gate: None,
                 sast: audit.sast,
                 sca: audit.sca,
                 quality: None,
@@ -297,18 +300,27 @@ fn redact_scope(root: &Path, scope: &str) -> String {
     scope.to_string()
 }
 
-fn rule_statuses(groups: &[String]) -> Vec<RuleStatus> {
+fn rule_statuses(groups: &[String], reports: &[crate::sast::SastReport]) -> Vec<RuleStatus> {
+    use crate::sast::SastStatus;
     let mut statuses: Vec<_> = groups
         .iter()
         .map(|rule_group| RuleStatus {
             rule_group: rule_group.clone(),
-            status: "unknown".to_string(),
+            status: "evaluated".to_string(),
         })
         .collect();
-    statuses.push(RuleStatus {
-        rule_group: "unsupported languages and unevaluated rules".to_string(),
-        status: "unknown".to_string(),
-    });
+    if groups.is_empty() || reports.iter().any(|r| r.status == SastStatus::Unknown) {
+        statuses.push(RuleStatus {
+            rule_group: "unsupported languages and unevaluated rules".to_string(),
+            status: "unknown".to_string(),
+        });
+    }
+    if reports.iter().any(|r| r.status == SastStatus::Error) {
+        statuses.push(RuleStatus {
+            rule_group: "static analysis".into(),
+            status: "error".into(),
+        });
+    }
     statuses
 }
 
@@ -330,6 +342,20 @@ fn validate_scan_path(file: &str) -> Result<(), String> {
 
 fn project_id(root: &Path) -> String {
     digest(root.to_string_lossy().as_bytes())
+}
+
+pub fn keyed_project_id(key: &str) -> Result<String, &'static str> {
+    if key.len() > 100
+        || !key.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(
+            "expected --project-key with 1-100 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit",
+        );
+    }
+    Ok(digest(format!("project-key\0{key}").as_bytes()))
 }
 
 fn canonical_directory(path: &Path) -> Result<PathBuf, String> {
@@ -473,6 +499,11 @@ fn validate_identity(envelope: &ScanEnvelope) -> Result<(), String> {
 }
 
 fn validate_statuses(envelope: &ScanEnvelope) -> Result<(), String> {
+    if let Some(gate) = &envelope.result.security_gate {
+        if *gate != crate::security::Gate::evaluate(gate.scope, &envelope.result) {
+            return Err("security gate contradicts scan evidence".into());
+        }
+    }
     if let Some(report) = &envelope.result.quality {
         crate::quality::validate_report(report)?;
     }
@@ -547,6 +578,14 @@ fn validate_envelope_complete(envelope: &ScanEnvelope) -> Result<(), String> {
         )
     {
         return Err("scan result severity counts do not match findings".to_string());
+    }
+    let highest = [(high, "HIGH"), (medium, "MEDIUM"), (low, "LOW")]
+        .into_iter()
+        .find_map(|(count, severity)| (count > 0).then_some(severity));
+    if envelope.result.highest_severity.as_deref() != highest
+        || envelope.result.policy_failed != (high > 0)
+    {
+        return Err("scan severity or policy contradicts findings".into());
     }
     Ok(())
 }
@@ -647,10 +686,24 @@ fn query_history(connection: &Connection) -> Result<Vec<HistoryRow>, String> {
         .map_err(|error| error.to_string())
 }
 
-fn erase_project(transaction: &Transaction<'_>, project_id: &str) -> Result<usize, String> {
-    transaction
-        .execute("DELETE FROM projects WHERE project_id = ?1", [project_id])
-        .map_err(|error| error.to_string())
+fn deletion_scope(connection: &Connection, project_id: &str) -> Result<(usize, String), String> {
+    let mut statement = connection
+        .prepare("SELECT run_id FROM scan_runs WHERE project_id = ?1 ORDER BY run_id")
+        .map_err(|error| error.to_string())?;
+    let mut rows = statement.query([project_id]).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    hash.update(project_id.as_bytes());
+    let mut count = 0;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let run: String = row.get(0).map_err(|e| e.to_string())?;
+        hash.update((run.len() as u64).to_be_bytes());
+        hash.update(run.as_bytes());
+        count += 1;
+    }
+    if count == 0 {
+        return Err("unknown project id".into());
+    }
+    Ok((count, format!("{:x}", hash.finalize())))
 }
 
 fn timestamp_utc() -> String {
@@ -729,7 +782,7 @@ fn legacy_envelope(audit: AuditResult) -> ScanEnvelope {
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             rule_version: "legacy".to_string(),
             detected_scopes: audit.detected_scopes,
-            evaluated_rule_groups: rule_statuses(&audit.evaluated_rule_groups),
+            evaluated_rule_groups: rule_statuses(&audit.evaluated_rule_groups, &audit.sast),
             exclusions: audit.exclusions,
             findings,
             high: audit.high,
@@ -737,6 +790,7 @@ fn legacy_envelope(audit: AuditResult) -> ScanEnvelope {
             low: audit.low,
             highest_severity: audit.highest_severity,
             policy_failed: audit.policy_failed,
+            security_gate: None,
             sast: audit.sast,
             sca: audit.sca,
             quality: None,
@@ -762,7 +816,7 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
 }
 
 pub struct HistoryStore {
-    connection: Connection,
+    pub(crate) connection: Connection,
 }
 
 impl HistoryStore {
@@ -798,19 +852,31 @@ impl HistoryStore {
         query_envelope(&self.connection, run_id)
     }
 
-    pub fn delete_project(&mut self, project_id: &str) -> Result<usize, String> {
+    pub fn preview_delete(data_dir: &Path, project_id: &str) -> Result<(usize, String), String> {
+        let connection = Connection::open_with_flags(
+            history_database_path(data_dir),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|e| e.to_string())?;
+        deletion_scope(&connection, project_id)
+    }
+
+    pub fn delete_project(
+        &mut self,
+        project_id: &str,
+        confirmation: &str,
+    ) -> Result<usize, String> {
         let transaction = self
             .connection
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let runs = transaction
-            .query_row(
-                "SELECT COUNT(*) FROM scan_runs WHERE project_id = ?1",
-                [project_id],
-                |row| row.get::<_, usize>(0),
-            )
+        let (runs, expected) = deletion_scope(&transaction, project_id)?;
+        if confirmation != expected {
+            return Err("invalid or stale confirmation; preview deletion again".into());
+        }
+        transaction
+            .execute("DELETE FROM projects WHERE project_id = ?1", [project_id])
             .map_err(|error| error.to_string())?;
-        let _ = erase_project(&transaction, project_id)?;
         transaction.commit().map_err(|error| error.to_string())?;
         Ok(runs)
     }
@@ -905,6 +971,7 @@ mod tests {
                 low: 0,
                 highest_severity: None,
                 policy_failed: false,
+                security_gate: None,
             },
         }
     }
@@ -1077,7 +1144,9 @@ mod tests {
         let mut store = HistoryStore::open_in(&dir).unwrap();
         store.save(&fixture_envelope("project-a", "run-a")).unwrap();
         store.save(&fixture_envelope("project-b", "run-b")).unwrap();
-        assert_eq!(store.delete_project("project-a").unwrap(), 1);
+        let (_, token) = HistoryStore::preview_delete(&dir, "project-a").unwrap();
+        assert!(store.delete_project("project-b", &token).is_err());
+        assert_eq!(store.delete_project("project-a", &token).unwrap(), 1);
         let rows = store.list().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].run_id, "run-b");
@@ -1109,7 +1178,8 @@ mod tests {
         let raw = fs::read(history_database_path(&dir)).unwrap();
         assert!(!String::from_utf8_lossy(&raw).contains("canary-value"));
         let mut store = HistoryStore::open_in(&dir).unwrap();
-        assert_eq!(store.delete_project(&project_id).unwrap(), 1);
+        let (_, token) = HistoryStore::preview_delete(&dir, &project_id).unwrap();
+        assert_eq!(store.delete_project(&project_id, &token).unwrap(), 1);
         assert!(store.get("run-redacted").unwrap().is_none());
         drop(store);
         fs::remove_dir_all(dir).unwrap();

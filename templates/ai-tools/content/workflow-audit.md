@@ -1,5 +1,7 @@
 # Security audit
 
+Start with the read-only `snipe-code scan . --json`. Treat `unknown` or incomplete status as not evaluated. Write a report only when the user asks for one.
+
 1. Preview `snipe-code audit . --export md`: show the exact project target, working directory, command, report destination, and file changes. Audit writes a security report in the target. Obtain explicit approval for that report write before running it.
 2. Review findings against source. Identify false positives; propose fixes only for confirmed risks. Before source edits, preview exact files and changes and obtain separate explicit approval for that scope.
 3. Preview the exact test commands, working directory, database target, endpoint access, network/data transmission, installation and expected effects. Obtain separate explicit approval for each applicable effect before running tests. Do not install or access endpoints or share data without their own approval.

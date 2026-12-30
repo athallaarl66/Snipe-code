@@ -123,8 +123,8 @@ fn parse(root: &Path, p: &Policy, text: &str) -> Result<(Coverage, Vec<String>),
             let source = crate::audit::read_bounded_within_root(root, &root.join(&path), MAX_INPUT)
                 .ok_or("coverage source unreadable or too large")?;
             if lines
-                .keys()
-                .any(|&line| line > source.lines().count() as u64)
+                .last_key_value()
+                .is_some_and(|(&line, _)| line > source.lines().count() as u64)
             {
                 return Err("LCOV line outside source file");
             }

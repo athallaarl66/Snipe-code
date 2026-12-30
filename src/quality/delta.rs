@@ -79,18 +79,6 @@ fn compatible(base: &ScanEnvelope, current: &ScanEnvelope) -> bool {
     }
     true
 }
-fn complete(e: &ScanEnvelope) -> bool {
-    e.result
-        .evaluated_rule_groups
-        .iter()
-        .all(|g| matches!(g.status.as_str(), "evaluated" | "not-applicable"))
-        && e.result.sast.iter().all(|r| {
-            matches!(
-                r.status,
-                crate::sast::SastStatus::Evaluated | crate::sast::SastStatus::NotApplicable
-            )
-        })
-}
 pub fn compare(
     root: &Path,
     current: &ScanEnvelope,
@@ -118,7 +106,7 @@ pub fn compare(
         if !compatible(base, current) {
             return Err("baseline schema, project, rules or fingerprint versions incompatible");
         }
-        if !complete(base) || !complete(current) {
+        if !crate::security::complete(&base.result) || !crate::security::complete(&current.result) {
             return Err("baseline or current evaluated scope incomplete");
         }
         let resolved = git(
@@ -176,6 +164,21 @@ pub fn compare(
         };
         let before = fingerprints(base);
         let after = fingerprints(current);
+        let missing: BTreeSet<_> = base
+            .result
+            .findings
+            .iter()
+            .filter(|f| !after.contains(&f.fingerprint))
+            .map(|f| (&f.rule_id, &f.file))
+            .collect();
+        if current
+            .result
+            .findings
+            .iter()
+            .any(|f| !before.contains(&f.fingerprint) && missing.contains(&(&f.rule_id, &f.file)))
+        {
+            return Err("finding location changed or identity is ambiguous");
+        }
         delta.new = after.difference(&before).cloned().collect();
         delta.resolved = before.difference(&after).cloned().collect();
         delta.unchanged = after.intersection(&before).cloned().collect();

@@ -1,4 +1,5 @@
 mod global_skill;
+mod tui;
 
 use std::io::IsTerminal;
 use std::path::Path;
@@ -18,7 +19,10 @@ fn dispatch(args: &[String]) {
     match args.get(1).map(|s| s.as_str()) {
         None => {
             if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                run_launcher();
+                if let Err(error) = tui::run() {
+                    eprintln!("Cannot open the terminal interface: {error}");
+                    std::process::exit(3);
+                }
             } else {
                 usage_error(
                     "Usage: snipe-code <command> [options]. Run 'snipe-code help' for commands.",
@@ -35,6 +39,9 @@ fn dispatch(args: &[String]) {
         Some("analyze") => run_analyze_cmd(args),
         Some("audit") => run_audit_cmd(args),
         Some("scan") => run_scan_cmd(args),
+        Some("inventory") => run_local("inventory", snipe_code::inventory::run(&args[2..])),
+        Some("issues") => run_local("issues", snipe_code::issues::run(&args[2..])),
+        Some("dashboard") => run_local("dashboard", snipe_code::dashboard::run(&args[2..])),
         Some("quality") => run_quality_cmd(args),
         Some("qa") => run_qa_cmd(args),
         Some("advisory") => run_advisory_cmd(args),
@@ -57,138 +64,10 @@ fn dispatch(args: &[String]) {
     }
 }
 
-const LAUNCHER_ITEMS: [&str; 7] = [
-    "Create a new project",
-    "Understand an existing project",
-    "Run tests and quality checks",
-    "Audit project security",
-    "View help",
-    "Install global AI skill",
-    "Exit",
-];
-
-fn select(prompt: &str, items: &[&str]) -> Option<usize> {
-    println!("Use arrow keys to choose, Enter to select, Esc to cancel.");
-    match dialoguer::Select::new()
-        .with_prompt(prompt)
-        .items(items)
-        .default(0)
-        .interact_opt()
-    {
-        Ok(choice) => choice,
-        Err(error) => {
-            eprintln!("Selection cancelled: {error}");
-            None
-        }
-    }
-}
-
-fn input(prompt: &str, default: Option<&str>) -> Option<String> {
-    let mut field = dialoguer::Input::<String>::new().with_prompt(prompt);
-    if let Some(value) = default {
-        field = field.default(value.to_owned());
-    }
-    match field.interact_text() {
-        Ok(value) => Some(value),
-        Err(error) => {
-            eprintln!("Input cancelled: {error}");
-            None
-        }
-    }
-}
-
-fn launch_command(command: &str, arguments: &[&str]) {
-    let mut args = vec!["snipe-code".to_owned(), command.to_owned()];
-    args.extend(arguments.iter().map(|arg| (*arg).to_owned()));
-    dispatch(&args);
-}
-
-fn run_launcher() {
-    println!(
-        r#"
-  ____  _   _ ___ ____  _____        ____ ___  ____  _____
- / ___|| \ | |_ _|  _ \| ____|      / ___/ _ \|  _ \| ____|
- \___ \|  \| || || |_) |  _| _____ | |  | | | | | | |  _|
-  ___) | |\  || ||  __/| |__|_____|| |__| |_| | |_| | |___
- |____/|_| \_|___|_|   |_____|      \____\___/|____/|_____|
-
- SNIPE-CODE v{}  |  Author: Athalla
- Create projects. Explore code. Check quality and security.
-
- Quick commands: new  |  analyze  |  scan  |  verify  |  help
- Run `snipe-code help <command>` for details.
-"#,
-        env!("CARGO_PKG_VERSION")
-    );
-    loop {
-        match select("What would you like to do?", &LAUNCHER_ITEMS) {
-            Some(0) => launch_command("new", &[]),
-            Some(1) => launch_project_command("analyze"),
-            Some(2) => {
-                println!(
-                    "Verify runs declared commands and may modify files or use the network; it is not a sandbox. Future QA and quality-gate execution is unavailable."
-                );
-                launch_project_command("verify");
-            }
-            Some(3) => launch_security(),
-            Some(4) => launch_command("help", &[]),
-            Some(5) => {
-                global_skill::run(&[]);
-            }
-            Some(6) | None => return,
-            _ => unreachable!(),
-        }
-    }
-}
-
-fn launch_project_command(command: &str) {
-    if let Some(target) = input("Project path", Some(".")) {
-        println!("Target: {target}");
-        launch_command(command, &[&target]);
-    }
-}
-
-fn launch_security() {
-    let choices = [
-        "Scan project (read-only)",
-        "Export a saved scan JSON to a security report",
-        "View scan history",
-        "Legacy audit (writes reports into the target)",
-        "Back",
-    ];
-    match select("Security operation", &choices) {
-        Some(0) => launch_project_command("scan"),
-        Some(1) => {
-            println!("Export writes a security report to the specified directory.");
-            let Some(source) = input("Scan JSON path", None) else {
-                return;
-            };
-            let Some(format) = input("Format (md, pdf, or docx)", Some("md")) else {
-                return;
-            };
-            let Some(output) = input("Output directory", None) else {
-                return;
-            };
-            launch_command(
-                "export",
-                &[&source, "--format", &format, "--output", &output],
-            );
-        }
-        Some(2) => {
-            println!(
-                "History opens the local history store and may create its database. Use 'snipe-code help history' for all history operations."
-            );
-            if let Some(0) = select("History", &["List saved scans", "Back"]) {
-                launch_command("history", &["list"]);
-            }
-        }
-        Some(3) => {
-            println!(
-                "Legacy audit writes security report files into the target directory and may replace existing reports."
-            );
-            launch_project_command("audit");
-        }
-        _ => {}
+fn run_local(command: &str, result: Result<(), String>) {
+    if let Err(message) = result {
+        eprintln!("{command}: {message}");
+        std::process::exit(if message.starts_with("Usage:") { 2 } else { 3 });
     }
 }
 
@@ -321,15 +200,34 @@ fn run_qa_cmd(args: &[String]) {
 }
 
 fn run_scan_cmd(args: &[String]) {
+    use snipe_code::security::{Gate, Scope};
     let rest: Vec<String> = args.iter().skip(2).cloned().collect();
     let mut path = ".";
     let mut path_seen = false;
     let mut json = false;
     let mut save = false;
     let mut snapshot = None;
+    let mut gate = None;
+    let mut project_id = None;
     let mut tokens = rest.iter();
     while let Some(token) = tokens.next() {
         match token.as_str() {
+            "--project-key" if project_id.is_none() => {
+                let key = tokens
+                    .next()
+                    .unwrap_or_else(|| usage_error("missing --project-key"));
+                project_id = Some(
+                    snipe_code::history::keyed_project_id(key).unwrap_or_else(|e| usage_error(e)),
+                );
+            }
+            "--gate" if gate.is_none() => {
+                gate = Some(match tokens.next().map(String::as_str) {
+                    Some("source") => Scope::Source,
+                    Some("dependencies") => Scope::Dependencies,
+                    Some("all") => Scope::All,
+                    _ => usage_error("--gate requires source, dependencies or all"),
+                });
+            }
             "--snapshot" => {
                 if snapshot.is_some() {
                     usage_error("duplicate --snapshot");
@@ -364,11 +262,15 @@ fn run_scan_cmd(args: &[String]) {
             snipe_code::sca::now(),
         ));
     }
-    let envelope = snipe_code::history::ScanEnvelope::from_audit(Path::new(path), result)
+    let mut envelope = snipe_code::history::ScanEnvelope::from_audit(Path::new(path), result)
         .unwrap_or_else(|error| {
             eprintln!("scan: {error}");
             std::process::exit(3);
         });
+    if let Some(id) = project_id {
+        envelope.result.project_id = id;
+    }
+    envelope.result.security_gate = gate.map(|scope| Gate::evaluate(scope, &envelope.result));
     if save {
         let data_dir = snipe_code::history::default_data_dir().unwrap_or_else(|error| {
             eprintln!("history: {error}");
@@ -395,12 +297,30 @@ fn run_scan_cmd(args: &[String]) {
             "Audit scan: {} HIGH, {} MEDIUM, {} LOW",
             envelope.result.high, envelope.result.medium, envelope.result.low
         );
+        let reports = &envelope.result.sast;
+        for status in [
+            snipe_code::sast::SastStatus::Evaluated,
+            snipe_code::sast::SastStatus::Unknown,
+            snipe_code::sast::SastStatus::Error,
+            snipe_code::sast::SastStatus::NotApplicable,
+        ] {
+            let count = reports.iter().filter(|r| r.status == status).count();
+            if count != 0 {
+                println!("SAST {status:?}: {count}");
+            }
+        }
         if let Some(report) = &envelope.result.sca {
             println!(
                 "Dependency analysis: {} ({})",
                 report.status, report.coverage
             );
         }
+    }
+    if let Some(gate) = &envelope.result.security_gate {
+        if !json {
+            println!("Security gate ({:?}): {}", gate.scope, gate.state.name());
+        }
+        std::process::exit(gate.exit_code());
     }
 }
 
@@ -422,7 +342,7 @@ fn run_quality_cmd(args: &[String]) {
             }
         } else if matches!(
             token,
-            "--config" | "--coverage" | "--baseline" | "--base-ref"
+            "--config" | "--coverage" | "--baseline" | "--base-ref" | "--project-key"
         ) {
             i += 1;
             let value = rest
@@ -456,6 +376,10 @@ fn run_quality_cmd(args: &[String]) {
         eprintln!("quality: invalid current scan");
         std::process::exit(3);
     });
+    if let Some(key) = flags.get("--project-key") {
+        envelope.result.project_id =
+            history::keyed_project_id(key).unwrap_or_else(|e| usage_error(e));
+    }
     let baseline = flags.get("--baseline").and_then(|p| {
         quality::read_input(Path::new(p)).ok()?;
         history::read_scan(Path::new(p)).ok()
@@ -550,7 +474,7 @@ fn run_history_cmd(args: &[String]) {
         .unwrap_or_else(|| usage_error("history requires list, show, export, or delete"));
     if !matches!(
         (operation, args.len()),
-        ("list", 3) | ("show", 4) | ("export", 6) | ("delete", 4)
+        ("list", 3) | ("show", 4) | ("export", 6) | ("delete", 4..=6)
     ) || (operation == "export" && args[4] != "--output")
         || (operation != "list" && args[3].starts_with('-'))
         || (operation == "export" && args[5].starts_with('-'))
@@ -561,7 +485,36 @@ fn run_history_cmd(args: &[String]) {
         eprintln!("history: {error}");
         std::process::exit(3);
     });
-    let mut store = snipe_code::history::HistoryStore::open_in(&data_dir).unwrap_or_else(|error| {
+    if operation == "delete" {
+        let project = &args[3];
+        let confirmation = match &args[4..] {
+            [] => None,
+            [flag] if flag == "--dry-run" => None,
+            [flag, token] if flag == "--confirm" => Some(token),
+            _ => usage_error("expected --dry-run or --confirm <preview-token>"),
+        };
+        let (runs, token) = snipe_code::history::HistoryStore::preview_delete(&data_dir, project)
+            .unwrap_or_else(|error| history_error(&error));
+        println!(
+            "Project {project}: permanently delete {runs} scan run(s) and related issue history."
+        );
+        let Some(confirmation) = confirmation else {
+            println!("To approve, repeat history delete {project} --confirm {token}");
+            if args.len() == 4 {
+                usage_error("deletion requires explicit confirmation");
+            }
+            return;
+        };
+        if confirmation != &token {
+            history_error("invalid or stale confirmation; preview deletion again");
+        }
+        let deleted = snipe_code::history::HistoryStore::open_in(&data_dir)
+            .and_then(|mut store| store.delete_project(project, confirmation))
+            .unwrap_or_else(|error| history_error(&error));
+        println!("Deleted {deleted} scan run(s) for project {project}");
+        return;
+    }
+    let store = snipe_code::history::HistoryStore::open_in(&data_dir).unwrap_or_else(|error| {
         eprintln!("history: {error}");
         std::process::exit(3);
     });
@@ -596,15 +549,6 @@ fn run_history_cmd(args: &[String]) {
                 .and_then(|()| file.write_all(b"\n").map_err(serde_json::Error::io))
                 .unwrap_or_else(|error| history_error(&error.to_string()));
             println!("Exported {}", args[5]);
-        }
-        "delete" if args.len() == 4 => {
-            let deleted = store
-                .delete_project(&args[3])
-                .unwrap_or_else(|error| history_error(&error));
-            if deleted == 0 {
-                history_error("unknown project id");
-            }
-            println!("Deleted {deleted} scan run(s) for project {}", args[3]);
         }
         "list" | "show" | "export" | "delete" => usage_error("invalid history arguments"),
         _ => usage_error("unknown history operation"),
@@ -875,15 +819,20 @@ fn print_command_help(cmd: &str) {
     match cmd {
         "analyze" => println!("{}", ANALYZE_HELP),
         "audit" => println!("{}", AUDIT_HELP),
+        "inventory" => println!("{}", snipe_code::inventory::HELP),
+        "issues" => println!("{}", snipe_code::issues::HELP),
+        "dashboard" => println!("{}", snipe_code::dashboard::HELP),
         "scan" => println!(
-            "snipe-code scan [PATH] [--json] [--save] [--snapshot <FILE|DIR>] - offline audit; --save stores local history"
+            "snipe-code scan [PATH] [--json] [--save] [--snapshot <FILE|DIR>] [--gate source|dependencies|all] [--project-key KEY]\nOffline audit; --save stores local history. Use a unique key per project across clones. Without --gate, exit 0 means scan completed.\nGate exits: 0 pass, 1 high/critical finding, 4 incomplete. Usage 2, runtime error 3."
         ),
         "advisory" => println!("{ADVISORY_HELP}"),
         "quality" => println!("{QUALITY_HELP}"),
         "qa" => run_qa_cmd(&[String::new(), "qa".into(), "--help".into()]),
-        "export" => println!("snipe-code export <scan.json> --format <md,pdf,docx> --output <DIR>"),
+        "export" => {
+            println!("snipe-code export <scan.json> --format <md,pdf,docx,sarif> --output <DIR>")
+        }
         "history" => println!(
-            "snipe-code history list | show <run-id> | export <run-id> --output <FILE> | delete <project-id>"
+            "snipe-code history list | show <run-id> | export <run-id> --output <FILE> | delete <project-id> --dry-run | delete <project-id> --confirm <preview-token>"
         ),
         "verify" => println!("{}", VERIFY_HELP),
         "skill" => println!("{}", global_skill::HELP),
@@ -901,7 +850,7 @@ const HELP_TEXT: &str = r#"SNIPE-CODE CLI - Rust scaffolding and heuristic secur
 USAGE
     snipe-code [COMMAND] [OPTIONS]
 
-An interactive invocation without a command opens the goal launcher. Without
+An interactive invocation without a command opens the full-screen interface. Without
 an interactive terminal, select a command; no project is created.
 
 COMMANDS
@@ -909,6 +858,9 @@ COMMANDS
     analyze    Report project structure and dependencies (read-only, offline)
     audit      Legacy security audit and report export
     scan       Scan without writing; --save stores local history
+    inventory  List dependency coordinates or print a CycloneDX SBOM
+    issues     Track saved findings, owners, decisions and overdue work
+    dashboard  Create a standalone HTML dashboard from a saved scan
     advisory   Refresh the OSV snapshot explicitly using curl and HTTPS
     quality    Analyze Rust metrics, imported coverage, and baseline policy
     qa         Plan reviewable test cases from structured requirements
@@ -1010,7 +962,7 @@ EXAMPLES
                    --database none --name site
 "#;
 
-const QUALITY_HELP: &str = "snipe-code quality [PATH] --config <FILE> [--coverage <LCOV>] [--baseline <SCAN_JSON> --base-ref <REF>] [--json] [--save]
+const QUALITY_HELP: &str = "snipe-code quality [PATH] --config <FILE> [--coverage <LCOV>] [--baseline <SCAN_JSON> --base-ref <REF>] [--json] [--save] [--project-key KEY]
 Read-only analysis; never runs target tests or installs dependencies.
 Coverage is imported, not computed. Baseline Git checks are local/read-only.
 Only --save writes local history. Outcomes: pass/fail/unknown/not-applicable.
@@ -1026,7 +978,7 @@ with scan --snapshot <FILE|DIR>. Invalid refresh retains previous snapshot.";
 const AUDIT_HELP: &str = r#"snipe-code audit - Legacy project security audit
 
 USAGE
-    snipe-code audit [PATH] [--export <md,pdf,docx>] [--json]
+    snipe-code audit [PATH] [--export <md,pdf,docx,sarif>] [--json]
 
 DESCRIPTION
     Scan the project and write security reports into the target directory.
@@ -1037,7 +989,7 @@ ARGUMENTS
     PATH         Project directory (default: current directory)
 
 OPTIONS
-    --export <md,pdf,docx>   Comma-separated formats, without a prompt
+    --export <md,pdf,docx,sarif>   Comma-separated formats, without a prompt
     --json                   Print the result as JSON on stdout; report files
                              are still written and progress goes to stderr.
 

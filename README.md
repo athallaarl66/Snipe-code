@@ -156,26 +156,42 @@ installed through cargo. No registry keys or system files are touched.
 
 ## Commands
 
-Run `snipe-code` in an interactive terminal to see the ASCII SNIPE-CODE banner,
-compiled version, author Athalla, and quick commands: `new`, `analyze`, `scan`,
-`verify`, and `help`. The launcher then lets you choose a goal: Create a new
-project, Understand an existing project, Run tests and quality checks, Audit project
-security, View help, Install global AI skill, or Exit. Security offers scan, export, history, and legacy audit;
-legacy audit writes reports into the target. With no interactive terminal, a bare
-`snipe-code` prints usage and exits `2` without starting an operation.
+Run `snipe-code` in an interactive terminal to open the full-screen interface. It works
+offline: actions are on the left, the selected action's fields at the top right, and
+results below. Findings, issues and saved scans appear as a table with a detail pane.
+Press Enter on a row to copy its IDs into the matching fields.
+
+| Group | Actions |
+| --- | --- |
+| Project | `new`, `analyze`, `inventory` and SBOM |
+| Security | `scan`, `dashboard`, `export`, legacy `audit` |
+| Quality | `verify`, `quality`, `qa plan` |
+| History | list, show, export, delete with preview and typed confirmation |
+| Issues | sync, list and filters, overdue check, assign, start, waivers, decision history |
+| Help | install AI skills, help, FAQ, version |
+
+Keys: Up/Down move, Enter opens or runs, Left/Right change a choice, Ctrl+U clears a
+field, Tab reaches the output, Esc goes back, `q` in the action list or Ctrl+C quits.
+Each run shows the equivalent command and its exit code. `new`, `verify` and legacy
+`audit` switch to the normal terminal so their own prompts and approvals apply.
+`advisory refresh` uses the network and stays command-line only. With no interactive
+terminal, a bare `snipe-code` prints usage and exits `2` without starting an operation.
 
 Direct commands bypass the launcher, including `new`, `analyze`, `audit`, and
 `verify`. For scripts, specify `snipe-code new` rather than a bare invocation.
 
 | Command | What it does |
 | --- | --- |
-| `snipe-code` | Interactive goal launcher |
+| `snipe-code` | Full-screen offline interface |
 | `snipe-code new` | Project-generation wizard |
 | `snipe-code analyze [PATH]` | Read-only report: languages and size, structure, entry points, dependencies, limits |
 | `snipe-code audit [PATH]` | Legacy heuristic audit with report export |
 | `snipe-code scan [PATH] [--json] [--save]` | Read-only audit; `--save` stores versioned JSON locally |
-| `snipe-code export <scan.json> --format <md,pdf,docx> --output <DIR>` | Export saved scan result to explicit directory |
+| `snipe-code export <scan.json> --format <md,pdf,docx,sarif> --output <DIR>` | Export saved scan result to explicit directory |
 | `snipe-code history` | Manage locally saved scan runs; export writes JSON |
+| `snipe-code inventory [PATH]` | List recorded dependencies or print a CycloneDX SBOM |
+| `snipe-code dashboard <scan.json> --output <new.html>` | Create an offline HTML report |
+| `snipe-code issues` | Track findings and decisions from saved runs |
 | `snipe-code skill [AGENT] [--install]` | Preview or install global AI agent instructions |
 | `snipe-code verify [PATH]` | Runs the quality gates the project declares |
 | `snipe-code quality [PATH] --config <FILE>` | Versioned quality gates; see quality gate configuration below |
@@ -190,7 +206,11 @@ Direct commands bypass the launcher, including `new`, `analyze`, `audit`, and
 | `new` | the directory that should hold the new project. The project is created at `<current directory>/<name>`, so `cd` to its parent first. A path argument does not move it. | the embedded templates, or `SNIPE_CODE_TEMPLATES` | `<current directory>/<name>/`; Git actions depend on the invocation, as described below | `0` generated, `1` generation failed, `2` usage error, `3` runtime error |
 | `analyze [PATH]` | anywhere; `PATH` defaults to the current directory | project files | nothing | `0`, `2`, `3` |
 | `audit [PATH]` | anywhere; legacy defaults to current directory | project files | legacy report files inside `PATH` | `0`, `1`, `2`, `3` |
-| `scan [PATH] [--json] [--save]` | anywhere | project files | JSON on stdout; history DB only with `--save` | `0`, `2`, `3` |
+| `scan [PATH] [--json] [--save]` | anywhere | project files, optional snapshot | summary or JSON on stdout; history DB only with `--save` | `0`, `2`, `3`; `--gate` adds `1`, `4` |
+| `inventory [PATH]` | anywhere | root dependency files | stdout only | `0`, `2`, `3` |
+| `dashboard` | anywhere | one or two scan JSON files | new HTML file | `0`, `2`, `3` |
+| `issues` | anywhere | local history DB | local issue records and JSON on stdout | `0`, `3` |
+| `quality [PATH] --config <FILE>` | anywhere | project files, policy, optional LCOV and baseline | summary or JSON on stdout; history DB only with `--save` | `0`, `1`, `2`, `3`, `4` |
 | `export <scan.json> --format <formats> --output <DIR>` | anywhere | versioned scan result | selected report files inside `DIR` | `0`, `2`, `3` |
 | `history` | anywhere | local history DB | JSON file for export; DB for delete | `0`, `2`, `3` |
 | `skill [AGENT] [--install]` | anywhere | embedded skill instructions and home environment | nothing on preview; skill directory and file on install | `0`, `2`, `3` |
@@ -213,7 +233,7 @@ Commands with side effects:
 ## new: scaffold a project
 
 ```bash
-snipe-code                                    # interactive goal launcher
+snipe-code                                    # full-screen interface
 snipe-code new --dry-run                      # preview the structure, write nothing
 snipe-code new --ai-tools cursor,claude-code  # pick AI artifacts without prompting
 snipe-code new --ai-tools none --name demo --json
@@ -294,6 +314,18 @@ What the Limits section says:
 Exit status: `0` report printed, `2` usage error, `3` the path is missing or is not a
 directory. The `--json` output carries the same findings as the text report.
 
+## inventory: list dependencies offline
+
+```bash
+snipe-code inventory . --json
+snipe-code inventory . --cyclonedx > sbom.json
+```
+
+`--json` shows coverage for each root file: `composer.lock`, `Cargo.lock`, `go.mod`
+and npm `package-lock.json` v3. `--cyclonedx` prints a CycloneDX 1.5 JSON SBOM.
+Both describe recorded names and versions, not what runs in production. Go entries
+are declarations only. Inventory neither installs packages nor checks advisories.
+
 ## audit: security scan
 
 ```bash
@@ -302,9 +334,35 @@ snipe-code export scan.json --format md,pdf --output ./reports
 snipe-code audit . --export md --json     # legacy; writes report file and JSON
 ```
 
-`scan` performs read-only heuristic checks and Rust candidate analysis, and emits
-JSON envelope with `schema_version: 2`. It does not create history unless called
-with `--save`.
+`scan` runs heuristic checks and Rust candidate analysis. `--json` prints an
+envelope with `schema_version: 2`. Only `--save` writes to local history.
+Without `--gate`, exit `0` means the scan finished, even if it found issues.
+
+```bash
+snipe-code scan . --gate source
+snipe-code scan . --gate dependencies --snapshot ./advisories
+snipe-code scan . --gate all --snapshot ./advisories --json
+```
+
+`source` fails on HIGH source findings. `dependencies` fails on high or critical
+package advisories. `all` checks both. Read `result.security_gate` in JSON or use
+the exit code: `0` pass, `1` fail, `4` incomplete, `2` usage error, `3` runtime error.
+A failure takes precedence over incomplete evidence. For example, without a
+failure, a missing snapshot makes the dependency gate incomplete. The source
+gate also returns `4` if no SAST file was evaluated or any returned `unknown` or `error`.
+It also returns `4` when either heuristic rule group did not finish.
+
+The line heuristics read PHP, Go, Java, C#, Rust, JavaScript/TypeScript (`.js`,
+`.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`) and `.vue` files. They flag
+literal secrets and SQL built by concatenation, plus interpolation in PHP strings,
+JavaScript/TypeScript template literals and Go `Sprintf`. Each check sees one line,
+so multi-line queries and values passed through variables are missed. Object and
+PHP array entries whose value contains spaces or repeats the key are treated as
+labels, which also skips a real passphrase written that way. These checks are not
+language analysis: PHP, Go, TypeScript and Vue stay `unknown` under SAST.
+
+Rule version `heuristic-3` changes finding fingerprints. Comparisons with scans
+saved under an earlier rule version report `unknown` instead of new or resolved.
 
 Rust rules cover straight-line local bindings from `std::env::var`/`args` to
 `sh`/`bash -c` command chains, SQL methods (`execute`, `query`, `query_row`,
@@ -346,15 +404,23 @@ Missing, malformed or corrupt snapshots stay `unknown`; expired snapshots stay
 not all vulnerabilities or ecosystems. Tests use synthetic responses, not live OSV.
 
 `audit --json` keeps its legacy `AuditResult` format. `scan --json` emits versioned
-envelope. `export` reads either format and writes selected `md`, `pdf`, or `docx` reports
+envelope. `export` reads either format and writes selected `md`, `pdf`, `docx`, or `sarif` reports
 into an existing directory. It never rescans source.
+
+`snipe-code export scan.json --format sarif --output ./reports` writes
+`Audit_Report.sarif` (SARIF 2.1.0). Results cover source findings only.
+Check the gate exit code separately: an empty result list can mean incomplete analysis.
+
+By default, the project ID depends on the checkout path. Pass the same
+`--project-key team.service` to `scan` and `quality` across clones to share an ID.
+Choose a unique key per project in trusted CI configuration. Reusing a key
+combines unrelated histories. Existing path-based runs keep their original IDs.
 
 ```bash
 snipe-code scan . --json --save
 snipe-code history list
 snipe-code history show <run-id>
 snipe-code history export <run-id> --output ./scan.json
-snipe-code history delete <project-id>
 ```
 
 `history export` writes the canonical envelope as JSON. Use `export scan.json --format
@@ -363,11 +429,55 @@ md,pdf,docx --output DIR` to render reports.
 History is opt-in. SQLite lives under `%LOCALAPPDATA%/snipe-code` on Windows,
 `~/Library/Application Support/snipe-code` on macOS, or `$XDG_DATA_HOME/snipe-code`
 (default `~/.local/share/snipe-code`) on Linux. Set `SNIPE_CODE_DATA_DIR` to select
-another location. History has no automatic expiry; delete a project's runs with its
-`project_id` from `history list`. Finding paths are relative, descriptions are redacted,
+another location. History has no automatic expiry. Finding paths are relative, descriptions are redacted,
 and Unix files use owner-only permissions. SQLite is not encrypted; protect the user
-account and backups accordingly. Saving and reading history use no network or project
+account and backups accordingly. Windows uses inherited ACLs; owner-only access is
+not enforced by SNIPE-CODE. Saving and reading history use no network or project
 database credentials.
+
+### Review saved scans offline
+
+```bash
+snipe-code dashboard scan.json --output report.html
+snipe-code dashboard scan.json --previous previous.json --output comparison.html
+```
+
+Each command creates a standalone HTML file and refuses to overwrite an existing
+file. `--previous` compares finding counts for the same project. The dashboard
+reads the quality delta from the saved scan rather than recalculating it.
+
+Use `history list` to find a saved run ID. Sync runs in chronological order,
+then use the issue ID from `issues list` to assign work or review decisions.
+
+```bash
+snipe-code issues sync <run-id> --sla-days 30
+snipe-code issues list --project <project-id>
+snipe-code issues assign <issue-id> platform-team
+snipe-code issues start <issue-id>
+snipe-code issues audit <issue-id>
+snipe-code issues notify --project <project-id>
+```
+
+The default deadline is 30 days from first detection. `notify` prints overdue
+issues as JSON and exits `3` if any are overdue. It sends no messages.
+`issues exception` and `issues false-positive` require a reason and an expiry
+date within 365 days. See `snipe-code help issues` for accepted reasons.
+Only comparable rescans can verify or reopen issues.
+Lists prioritize HIGH, then MEDIUM, then LOW; ties use the earliest deadline.
+Fingerprints include line numbers. Moving a finding can create another issue;
+the previous issue remains inconclusive rather than being automatically verified.
+Quality baseline comparison also returns unknown when a moved finding cannot
+be distinguished from a replacement in the same file and rule.
+
+### Delete project history
+
+Run `snipe-code history delete <project-id> --dry-run` with the project ID from
+`history list`. Check the run count before proceeding. Confirmation permanently
+deletes all saved runs, issues and decision history for that project.
+To proceed, run `snipe-code history delete <project-id> --confirm <preview-token>`
+with the token from the preview. Preview again if the token is stale.
+
+### Legacy audit behavior
 
 Audit traversal skips symbolic links and Windows reparse points, including junctions,
 before opening their targets. Canonical-path checks also reject reads outside the
@@ -390,7 +500,40 @@ a project is safe.
 
 ## Quality gate configuration
 
-The static scan does not compute coverage. Supply an LCOV report with `--coverage` to import it.
+Run either example from this checkout. Replace `./app` with the project directory.
+
+```bash
+snipe-code quality ./app --config examples/quality-rust.json
+snipe-code quality ./app --config examples/quality-polyglot.json --json
+```
+
+The [Rust policy](examples/quality-rust.json) checks cyclomatic and cognitive
+complexity, function length, duplicate blocks, line length and trailing whitespace.
+The [polyglot policy](examples/quality-polyglot.json) checks only line length and
+trailing whitespace across PHP, Vue, JavaScript, TypeScript, Go, Rust, Python,
+C# and Java. These text checks do not extend Rust security analysis to other languages.
+
+`quality` exits `0` for pass or disabled, `1` for failure, `2` for usage or
+configuration errors, `3` for runtime errors or no metric, and `4` for incomplete
+results. Use `--save` to keep a run in local history.
+
+### Import line coverage
+
+`quality` imports LCOV from your test runner. The static scan does not compute coverage.
+Save the policy below as `quality.json`, then
+run `snipe-code quality . --config quality.json --coverage lcov.info`.
+For `new-findings`, supply `--baseline <scan.json>` and `--base-ref <ref>` together.
+
+`lcov-line-coverage` counts only `DA` lines in the report after exclusions.
+Files missing from the report do not lower the percentage. Function and branch
+counts do not contribute. The threshold `6000` means 60% in basis points.
+
+Use a UTF-8 LCOV file of at most 1 MiB, 100,000 rows and 4,096 distinct source
+files. Each `SF` path must point to a file inside the project without crossing
+symlinks. Each source file is limited to 1 MiB. Duplicate files or lines,
+out-of-range lines and inconsistent `LF` or `LH` totals invalidate the import.
+Missing or invalid coverage follows the metric's `unknown` policy rather than
+counting as zero.
 
 <!-- quality-config-example -->
 ```json
@@ -603,7 +746,7 @@ After the agent discovers the skill, invocation depends on the host:
 These are agent prompts, not `snipe-code` shell commands. Names can conflict with
 other skills; verify the selected skill and its location before use.
 
-In an interactive terminal, run `snipe-code` and select **Install global AI skill**,
+In an interactive terminal, run `snipe-code` and select **Install AI skills**,
 or run `snipe-code skill`. Choose an agent, review the displayed destination, then
 confirm installation; confirmation defaults to no. Without a terminal, `skill` with
 no agent prints usage and exits `2`. Direct commands work without prompts:
@@ -640,8 +783,23 @@ snipe-code skill hermes
 snipe-code skill hermes --install
 ```
 
-Install creates parent directories and a new `snipe-code/SKILL.md`. An existing
-`snipe-code` directory causes failure, even if empty; it is never overwritten. A
+Install writes five focused skills, so an agent loads only the one the task needs:
+
+| Skill | Use for |
+| --- | --- |
+| `snipe-code` | Scaffold, analyze, pick another skill |
+| `snipe-code-audit` | Security check, gate, reports |
+| `snipe-code-triage` | Saved findings, issues, dashboard |
+| `snipe-code-verify` | Run or write tests |
+| `snipe-code-quality` | Dependencies, metrics, QA plan |
+
+The table below shows the `snipe-code` path; the others sit beside it under their own
+names. Preview reports each skill as not installed, matching this version, or different.
+After upgrading, remove the old `snipe-code` directory and install again.
+
+Install creates parent directories and each missing `SKILL.md`. An existing skill
+directory is kept, even if empty; it is never overwritten. If nothing new could be
+installed, the command exits `3`. A
 failed write can leave a partial file or parent directories: inspect them before retrying.
 Invalid arguments exit `2`; home resolution, selection, or installation errors exit `3`.
 
@@ -676,17 +834,18 @@ installation.
 | Tool | Rules | Skills | Commands | Workflows |
 | --- | --- | --- | --- | --- |
 | Cross-tool (AGENTS.md) | `AGENTS.md` | - | - | - |
-| Claude Code | `CLAUDE.md` | `.claude/skills/snipe-code/SKILL.md`, `.claude/skills/snipe-qa-planning/SKILL.md` | `.claude/commands/snipe-{audit,verify,test}.md` | - |
+| Claude Code | `CLAUDE.md` | `.claude/skills/snipe-code/SKILL.md`, `.claude/skills/snipe-qa-planning/SKILL.md` | `.claude/commands/snipe-{audit,verify,test,triage}.md` | - |
 | Cursor | `.cursor/rules/snipe-code.mdc`, `.cursorrules` | - | - | - |
-| OpenCode | - | `.opencode/skills/snipe-code/SKILL.md`, `.opencode/skills/snipe-qa-planning/SKILL.md` | `.opencode/commands/snipe-{audit,verify,test}.md` | - |
-| Antigravity | `GEMINI.md`, `.agents/rules/antigravity.md` | `.agents/skills/snipe-code/SKILL.md`, `.agents/skills/snipe-qa-planning/SKILL.md` | - | `.agents/workflows/snipe-{audit,verify,test}.md` |
+| OpenCode | - | `.opencode/skills/snipe-code/SKILL.md`, `.opencode/skills/snipe-qa-planning/SKILL.md` | `.opencode/commands/snipe-{audit,verify,test,triage}.md` | - |
+| Antigravity | `GEMINI.md`, `.agents/rules/antigravity.md` | `.agents/skills/snipe-code/SKILL.md`, `.agents/skills/snipe-qa-planning/SKILL.md` | - | `.agents/workflows/snipe-{audit,verify,test,triage}.md` |
 | GitHub Copilot | `.github/copilot-instructions.md` | - | - | - |
 | Windsurf | `.windsurf/rules/snipe-code.md` | - | - | - |
 | Hermes Agent | - | `.hermes/skills/snipe-code/SKILL.md`, `.hermes/skills/snipe-qa-planning/SKILL.md` | - | - |
 | Codex | `AGENTS.md` | - | - | - |
 | Gemini CLI | `GEMINI.md` | - | - | - |
 
-The three named artifacts guide audit review, verification, and test authoring.
+The four named artifacts guide audit review, verification, test authoring, and triage
+of saved findings.
 They request separate approval for effects; the agent remains responsible for
 following those instructions, and CLI preflight still applies. Generated projects
 include example test infrastructure. `verify` runs existing declared tests, not

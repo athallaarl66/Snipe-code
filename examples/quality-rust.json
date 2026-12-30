@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "enabled": true,
+  "metrics": [
+    {
+      "id": "rust-cyclomatic-complexity",
+      "version": 1,
+      "unit": "points",
+      "required": true,
+      "comparison": "maximum",
+      "threshold": 10,
+      "unknown": "unknown",
+      "exclusions": ["src/generated"]
+    },
+    {
+      "id": "rust-cognitive-complexity",
+      "version": 1,
+      "unit": "points",
+      "required": true,
+      "comparison": "maximum",
+      "threshold": 15,
+      "unknown": "unknown",
+      "exclusions": ["src/generated"]
+    },
+    {
+      "id": "rust-function-lines",
+      "version": 1,
+      "unit": "lines",
+      "required": true,
+      "comparison": "maximum",
+      "threshold": 100,
+      "unknown": "unknown",
+      "exclusions": ["src/generated"]
+    },
+    {
+      "id": "rust-duplicate-blocks",
+      "version": 1,
+      "unit": "blocks",
+      "required": true,
+      "comparison": "maximum",
+      "threshold": 0,
+      "unknown": "unknown",
+      "exclusions": ["src/generated"]
+    },
+    {
+      "id": "source-line-length",
+      "version": 1,
+      "unit": "characters",
+      "required": true,
+      "comparison": "maximum",
+      "threshold": 100,
+      "unknown": "unknown",
+      "exclusions": ["src/generated"]
+    },
+    {
+      "id": "source-trailing-whitespace",
+      "version": 1,
+      "unit": "lines",
+      "required": true,
+      "comparison": "maximum",
+      "threshold": 0,
+      "unknown": "unknown",
+      "exclusions": ["src/generated"]
+    }
+  ]
+}

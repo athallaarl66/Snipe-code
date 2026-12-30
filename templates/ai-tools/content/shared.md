@@ -19,9 +19,9 @@ Instructions for AI coding agents working in this project.
 - Read `.ai-workspace/rules.md` before editing code
 - Keep changes minimal and scoped to the request
 - Run the project's build and test command before claiming a change works
-- After touching input handling, secrets, or queries, run
-  `snipe-code audit . --export md`
-- Review each HIGH finding against source behavior. Report false positives unchanged. For confirmed risks, make the smallest safe fix, run tests, then repeat the audit
+- After touching input handling, secrets, or queries, run the read-only
+  `snipe-code scan .`
+- Review each HIGH finding against source behavior. Report false positives unchanged. For confirmed risks, make the smallest safe fix, run tests, then scan again. An `unknown` or incomplete status is not a clean result
 
 ## Code Style
 - Follow the conventions of the stack this project was generated with

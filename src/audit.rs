@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::BufWriter;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use dialoguer::MultiSelect;
 use docx_rs::*;
@@ -8,6 +8,11 @@ use printpdf::*;
 use serde::{Deserialize, Serialize};
 
 use crate::date;
+use crate::history::{ScanEnvelope, ScanResult};
+
+mod checks;
+mod coverage;
+mod sarif;
 
 /// Directories no traversal descends into: dependencies, build output, generated
 /// reports. Hidden directories are skipped as well. Shared by the audit walkers and
@@ -132,25 +137,6 @@ pub(crate) fn read_bounded_within_root(root: &Path, file: &Path, max_bytes: u64)
     String::from_utf8(bytes).ok()
 }
 
-#[cfg(not(windows))]
-fn is_link_or_unverified(entry: &fs::DirEntry) -> bool {
-    entry
-        .file_type()
-        .map(|kind| kind.is_symlink())
-        .unwrap_or(true)
-}
-
-#[cfg(windows)]
-fn is_link_or_unverified(entry: &fs::DirEntry) -> bool {
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    entry
-        .metadata()
-        .map(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-        .unwrap_or(true)
-}
-
 /// Select audit report formats; cancellation leaves the target unchanged.
 pub fn select_export_formats() -> Result<Option<Vec<String>>, String> {
     let options = ["Markdown (.md)", "PDF (.pdf)", "DOCX (.docx)"];
@@ -208,13 +194,13 @@ pub fn run_audit_scan(project_path: &str) -> Result<AuditResult, String> {
     }
     let root = fs::canonicalize(path).map_err(|error| error.to_string())?;
     let mut findings = Vec::new();
-    check_hardcoded_secrets(&root, &mut findings);
-    check_env_in_git(&root, &mut findings);
-    check_sql_injection(&root, &mut findings);
-    check_xss_risks(&root, &mut findings);
+    let mut files = Vec::new();
+    let complete = walk_files_from(&root, &root, &mut files);
+    files.sort();
+    let (detected_scopes, scopes_complete) = scopes_from_files(&root, &files);
+    let (sast, evaluated_rule_groups) =
+        checks::scan(&root, &files, complete, scopes_complete, &mut findings);
     check_security_configs(&root, &mut findings);
-    check_supported_stack_sources(&root, &mut findings);
-    let sast = scan_static_sources(&root);
     for report in &sast {
         for finding in &report.findings {
             findings.push(Finding {
@@ -226,7 +212,6 @@ pub fn run_audit_scan(project_path: &str) -> Result<AuditResult, String> {
             });
         }
     }
-    let detected_scopes = detect_scopes(&root);
     let high = findings.iter().filter(|f| f.severity == "HIGH").count();
     let medium = findings.iter().filter(|f| f.severity == "MEDIUM").count();
     let low = findings.iter().filter(|f| f.severity == "LOW").count();
@@ -250,10 +235,7 @@ pub fn run_audit_scan(project_path: &str) -> Result<AuditResult, String> {
         highest_severity: highest_severity.map(str::to_string),
         policy_failed: high > 0,
         detected_scopes,
-        evaluated_rule_groups: vec![
-            "common".to_string(),
-            "stack-specific heuristic rules".to_string(),
-        ],
+        evaluated_rule_groups,
         exclusions: vec![
             ".git, node_modules, vendor, target, dist, build, reports, symlinked directories"
                 .to_string(),
@@ -261,100 +243,16 @@ pub fn run_audit_scan(project_path: &str) -> Result<AuditResult, String> {
     })
 }
 
-fn scan_static_sources(root: &Path) -> Vec<crate::sast::SastReport> {
-    use crate::sast::{PACK_VERSION, SastReport, SastStatus, analyze_rust_source};
-    let mut files = walk_files(root);
-    files.sort();
-    let mut reports = Vec::new();
-    for file in files {
-        let relative = file
-            .strip_prefix(root)
-            .expect("walk stays in root")
-            .to_string_lossy()
-            .replace('\\', "/");
-        let extension = file
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or("");
-        if extension == "rs" {
-            let relative = file
-                .strip_prefix(root)
-                .expect("walk stays in root")
-                .to_string_lossy()
-                .replace('\\', "/");
-            reports.push(match read_bounded_within_root(root, &file, 262_144) {
-                Some(source) => analyze_rust_source(&relative, &source),
-                None => SastReport {
-                    file: relative.clone(),
-                    status: SastStatus::Unknown,
-                    language: "rust".to_string(),
-                    rule_pack_version: PACK_VERSION.to_string(),
-                    findings: Vec::new(),
-                    error: Some("source unavailable or input budget exceeded".to_string()),
-                },
-            });
-        } else if matches!(
-            extension,
-            "js" | "jsx"
-                | "ts"
-                | "tsx"
-                | "py"
-                | "go"
-                | "java"
-                | "cs"
-                | "php"
-                | "c"
-                | "cpp"
-                | "rb"
-                | "swift"
-                | "kt"
-        ) {
-            reports.push(SastReport {
-                file: relative,
-                status: SastStatus::Unknown,
-                language: "unsupported".to_string(),
-                rule_pack_version: PACK_VERSION.to_string(),
-                findings: Vec::new(),
-                error: None,
-            });
-        }
-    }
-    if reports.is_empty() {
-        reports.push(SastReport {
-            file: String::new(),
-            status: SastStatus::NotApplicable,
-            language: "rust".to_string(),
-            rule_pack_version: PACK_VERSION.to_string(),
-            findings: Vec::new(),
-            error: None,
-        });
-    }
-    reports
-}
-
 pub fn run_audit_report(project_path: &str, export_format: &str) -> Result<AuditResult, String> {
     let formats = validate_formats(export_format)?;
     let path = Path::new(project_path);
     let mut result = run_audit_scan(project_path)?;
+    let scan = ScanEnvelope::from_audit(path, result.clone())?;
     for format in formats {
-        let filename = match format.as_str() {
-            "md" => "Audit_Report.md",
-            "pdf" => "Audit_Report.pdf",
-            "docx" => "Audit_Report.docx",
-            _ => unreachable!("formats validated before export"),
-        };
-        let output = path.join(filename);
-        match format.as_str() {
-            "md" => fs::write(
-                &output,
-                generate_markdown(&result.findings, &result.detected_scopes),
-            )
-            .map_err(|e| e.to_string())?,
-            "pdf" => generate_pdf(&result.findings, &output, &result.detected_scopes)?,
-            "docx" => generate_docx(&result.findings, &output, &result.detected_scopes)?,
-            _ => unreachable!("formats validated before export"),
-        }
-        result.exported_files.push(filename.to_string());
+        let filename = format!("Audit_Report.{format}");
+        let output = path.join(&filename);
+        write_report(&format, &scan.result, &output)?;
+        result.exported_files.push(filename);
     }
     Ok(result)
 }
@@ -365,7 +263,7 @@ fn validate_formats(value: &str) -> Result<Vec<String>, String> {
         if token.is_empty() {
             return Err("export format contains an empty token".to_string());
         }
-        if !matches!(token, "md" | "pdf" | "docx") {
+        if !matches!(token, "md" | "pdf" | "docx" | "sarif") {
             return Err(format!("unsupported export format: {token}"));
         }
         if !formats.iter().any(|format| format == token) {
@@ -379,6 +277,21 @@ fn validate_formats(value: &str) -> Result<Vec<String>, String> {
 }
 
 pub(crate) fn detect_scopes(path: &Path) -> Vec<String> {
+    scopes_from_files(path, &walk_files(path)).0
+}
+
+fn write_report(format: &str, result: &ScanResult, path: &Path) -> Result<(), String> {
+    match format {
+        "md" => fs::write(path, generate_markdown(result)).map_err(|e| e.to_string()),
+        "pdf" => generate_pdf(result, path),
+        "docx" => generate_docx(result, path),
+        "sarif" => fs::write(path, sarif::render(result)).map_err(|e| e.to_string()),
+        _ => unreachable!("formats validated before export"),
+    }
+}
+
+fn scopes_from_files(path: &Path, files: &[PathBuf]) -> (Vec<String>, bool) {
+    let mut complete = true;
     let mut scopes = vec!["common".to_string()];
     if is_safe_entry(path, &path.join("frontend/package.json")) {
         scopes.push("frontend".to_string());
@@ -392,38 +305,26 @@ pub(crate) fn detect_scopes(path: &Path) -> Vec<String> {
     if is_safe_entry(path, &path.join("backend/pom.xml")) {
         scopes.push("backend:java".to_string());
     }
-    if is_safe_entry(path, &path.join("backend"))
-        && fs::read_dir(path.join("backend"))
-            .map(|entries| {
-                entries.flatten().any(|entry| {
-                    !is_link_or_unverified(&entry)
-                        && is_safe_entry(path, &entry.path())
-                        && entry
-                            .path()
-                            .extension()
-                            .is_some_and(|extension| extension == "csproj")
-                })
-            })
-            .unwrap_or(false)
-    {
+    let backend = path.join("backend");
+    if files.iter().any(|file| {
+        file.parent() == Some(&backend) && file.extension().is_some_and(|ext| ext == "csproj")
+    }) {
         scopes.push("backend:dotnet".to_string());
     }
     if is_safe_entry(path, &path.join("backend/composer.json")) {
         scopes.push("backend:php".to_string());
     }
-    for manifest in find_named_files(
-        path,
-        &[
-            "package.json",
-            "composer.json",
-            "go.mod",
-            "pom.xml",
-            "Cargo.toml",
-        ],
-    ) {
-        let text = read_within_root(path, &manifest)
-            .unwrap_or_default()
-            .to_lowercase();
+    for manifest in files.iter().filter(|file| {
+        matches!(
+            file.file_name().and_then(|n| n.to_str()),
+            Some("package.json" | "composer.json" | "go.mod" | "pom.xml" | "Cargo.toml")
+        )
+    }) {
+        let Some(text) = read_within_root(path, manifest) else {
+            complete = false;
+            continue;
+        };
+        let text = text.to_lowercase();
         let identity = if manifest.file_name().is_some_and(|name| name == "go.mod") {
             "go"
         } else if manifest.file_name().is_some_and(|name| name == "pom.xml") {
@@ -464,36 +365,17 @@ pub(crate) fn detect_scopes(path: &Path) -> Vec<String> {
             scopes.push(label);
         }
     }
-    scopes
+    (scopes, complete)
 }
 
 pub(crate) fn find_named_files(root: &Path, names: &[&str]) -> Vec<std::path::PathBuf> {
-    find_named_files_from(root, root, names)
-}
-
-fn find_named_files_from(root: &Path, path: &Path, names: &[&str]) -> Vec<std::path::PathBuf> {
-    let mut files = Vec::new();
-    let Ok(entries) = fs::read_dir(path) else {
-        return files;
-    };
-    for entry in entries.flatten() {
-        let candidate = entry.path();
-        if is_link_or_unverified(&entry) || !is_within_root(root, &candidate) {
-            continue;
-        }
-        if candidate.is_dir() {
-            if is_excluded_dir(&candidate) {
-                continue;
-            }
-            files.extend(find_named_files_from(root, &candidate, names));
-        } else if candidate
-            .file_name()
-            .is_some_and(|name| names.contains(&name.to_string_lossy().as_ref()))
-        {
-            files.push(candidate);
-        }
-    }
-    files
+    walk_files(root)
+        .into_iter()
+        .filter(|file| {
+            file.file_name()
+                .is_some_and(|name| names.contains(&name.to_string_lossy().as_ref()))
+        })
+        .collect()
 }
 
 /// One audit result. Public because the structured report serializes it.
@@ -519,7 +401,7 @@ pub fn render_scan_json(root: &Path, result: AuditResult) -> Result<String, Stri
 
 pub fn export_scan_json(input: &Path, formats: &str, output: &Path) -> Result<Vec<String>, String> {
     let formats = validate_formats(formats)?;
-    let mut result = crate::history::read_scan(input)?.to_audit_result();
+    let scan = crate::history::read_scan(input)?;
     if !output.is_dir() {
         return Err(format!(
             "output directory does not exist: {}",
@@ -527,39 +409,17 @@ pub fn export_scan_json(input: &Path, formats: &str, output: &Path) -> Result<Ve
         ));
     }
     for format in &formats {
-        let filename = match format.as_str() {
-            "md" => "Audit_Report.md",
-            "pdf" => "Audit_Report.pdf",
-            "docx" => "Audit_Report.docx",
-            _ => unreachable!("formats validated"),
-        };
-        let path = output.join(filename);
+        let path = output.join(format!("Audit_Report.{format}"));
         if path.symlink_metadata().is_ok() {
             return Err(format!("output already exists: {}", path.display()));
         }
     }
     let mut exported = Vec::new();
     for format in formats {
-        let filename = match format.as_str() {
-            "md" => "Audit_Report.md",
-            "pdf" => "Audit_Report.pdf",
-            "docx" => "Audit_Report.docx",
-            _ => unreachable!("formats validated"),
-        };
-        let path = output.join(filename);
-        match format.as_str() {
-            "md" => fs::write(
-                &path,
-                generate_markdown(&result.findings, &result.detected_scopes),
-            )
-            .map_err(|error| error.to_string())?,
-            "pdf" => generate_pdf(&result.findings, &path, &result.detected_scopes)?,
-            "docx" => generate_docx(&result.findings, &path, &result.detected_scopes)?,
-            _ => unreachable!("formats validated"),
-        }
+        let path = output.join(format!("Audit_Report.{format}"));
+        write_report(&format, &scan.result, &path)?;
         exported.push(path.display().to_string());
     }
-    result.exported_files = exported.clone();
     Ok(exported)
 }
 
@@ -605,131 +465,6 @@ pub fn validate_audit_args(args: &[String]) -> Result<(), String> {
 
 // === CHECKS ===
 
-fn check_hardcoded_secrets(path: &Path, findings: &mut Vec<Finding>) {
-    let secret_patterns = vec![
-        "password",
-        "secret",
-        "api_key",
-        "apikey",
-        "token",
-        "private_key",
-    ];
-    let extensions = vec![".ts", ".tsx", ".js", ".jsx", ".json"];
-
-    let mut files: Vec<std::path::PathBuf> = Vec::new();
-    for ext in &extensions {
-        files.extend(find_files(path, ext));
-    }
-    files.extend(find_dotfiles(path, &[".env", ".env.local"]));
-
-    for file in files {
-        if let Some(content) = read_within_root(path, &file) {
-            for (line_num, line) in content.lines().enumerate() {
-                for pattern in &secret_patterns {
-                    let lower = line.to_lowercase();
-                    let value = line.split_once('=').map(|(_, value)| value.trim());
-                    let literal_value = value.is_some_and(|value| {
-                        (!value.is_empty())
-                            && (value.contains('"')
-                                || value.contains('\'')
-                                || file
-                                    .file_name()
-                                    .is_some_and(|name| name == ".env" || name == ".env.local"))
-                            && !value.contains("process.env")
-                            && !value.contains("your-")
-                            && !value.contains("placeholder")
-                            && !value.contains("example")
-                    });
-                    if lower.contains(pattern)
-                        && !line.trim().starts_with('#')
-                        && line.contains('=')
-                        && literal_value
-                    {
-                        findings.push(Finding {
-                            severity: "HIGH".to_string(),
-                            category: "Hardcoded Secret".to_string(),
-                            description: format!("Potential hardcoded secret: {}", pattern),
-                            file: file.display().to_string(),
-                            line: line_num + 1,
-                        });
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn check_env_in_git(path: &Path, findings: &mut Vec<Finding>) {
-    let gitignore = path.join(".gitignore");
-    if let Some(content) = read_within_root(path, &gitignore) {
-        if !content.contains(".env") {
-            findings.push(Finding {
-                severity: "MEDIUM".to_string(),
-                category: "Git Security".to_string(),
-                description: ".env files not in .gitignore".to_string(),
-                file: ".gitignore".to_string(),
-                line: 0,
-            });
-        }
-    }
-}
-
-fn check_sql_injection(path: &Path, findings: &mut Vec<Finding>) {
-    let extensions = vec![".ts", ".tsx", ".js", ".jsx"];
-    for ext in &extensions {
-        let files = find_files(path, ext);
-        for file in files {
-            if let Some(content) = read_within_root(path, &file) {
-                for (line_num, line) in content.lines().enumerate() {
-                    let lower = line.to_lowercase();
-                    let executable_query = (lower.contains("query") || lower.contains("sql"))
-                        && line.contains('+')
-                        && (line.contains("SELECT")
-                            || line.contains("INSERT")
-                            || line.contains("UPDATE")
-                            || line.contains("DELETE")
-                            || line.contains("select")
-                            || line.contains("insert")
-                            || line.contains("update")
-                            || line.contains("delete"));
-                    if executable_query {
-                        findings.push(Finding {
-                            severity: "HIGH".to_string(),
-                            category: "SQL Injection".to_string(),
-                            description: "Potential SQL injection: string concatenation in query"
-                                .to_string(),
-                            file: file.display().to_string(),
-                            line: line_num + 1,
-                        });
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn check_xss_risks(path: &Path, findings: &mut Vec<Finding>) {
-    let extensions = vec![".tsx", ".jsx", ".vue"];
-    for ext in &extensions {
-        let files = find_files(path, ext);
-        for file in files {
-            if let Some(content) = read_within_root(path, &file) {
-                for (line_num, line) in content.lines().enumerate() {
-                    if line.contains("dangerouslySetInnerHTML") || line.contains("v-html") {
-                        findings.push(Finding {
-                            severity: "MEDIUM".to_string(),
-                            category: "XSS Risk".to_string(),
-                            description: "Direct HTML injection detected".to_string(),
-                            file: file.display().to_string(),
-                            line: line_num + 1,
-                        });
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn check_security_configs(path: &Path, findings: &mut Vec<Finding>) {
     if !path.join(".env.example").exists() {
         findings.push(Finding {
@@ -752,68 +487,53 @@ fn check_security_configs(path: &Path, findings: &mut Vec<Finding>) {
     }
 }
 
-fn check_supported_stack_sources(path: &Path, findings: &mut Vec<Finding>) {
-    for extension in ["php", "go", "java", "cs", "rs"] {
-        for file in find_files(path, &format!(".{extension}")) {
-            let Some(content) = read_within_root(path, &file) else {
-                continue;
-            };
-            for (line_num, line) in content.lines().enumerate() {
-                let lower = line.to_lowercase();
-                let sql = (lower.contains("query") || lower.contains("sql"))
-                    && (line.contains('+') || line.contains(" . "))
-                    && ["select", "insert", "update", "delete"]
-                        .iter()
-                        .any(|keyword| lower.contains(keyword));
-                let secret = ["password=", "api_key=", "apikey=", "token=", "private_key="]
-                    .iter()
-                    .any(|pattern| lower.contains(pattern))
-                    && (line.contains('"') || line.contains('\''))
-                    && !lower.contains("process.env")
-                    && !lower.contains("your-")
-                    && !lower.contains("placeholder")
-                    && !lower.contains("example");
-                if sql || secret {
-                    findings.push(Finding {
-                        severity: "HIGH".to_string(),
-                        category: "Stack Source Risk".to_string(),
-                        description:
-                            "Heuristic unsafe query or secret pattern in supported stack source"
-                                .to_string(),
-                        file: file.display().to_string(),
-                        line: line_num + 1,
-                    });
-                }
-            }
-        }
-    }
-}
-
 /// Every file under `path` that is not inside an excluded directory. The single
 /// traversal shared by the audit and by the analysis report; callers filter.
 pub(crate) fn walk_files(root: &Path) -> Vec<std::path::PathBuf> {
-    walk_files_from(root, root)
+    let mut files = Vec::new();
+    walk_files_from(root, root, &mut files);
+    files
 }
 
-fn walk_files_from(root: &Path, path: &Path) -> Vec<std::path::PathBuf> {
-    let mut files = Vec::new();
+fn walk_files_from(root: &Path, path: &Path, files: &mut Vec<PathBuf>) -> bool {
     let Ok(entries) = fs::read_dir(path) else {
-        return files;
+        return false;
     };
-    for entry in entries.flatten() {
-        let candidate = entry.path();
-        if is_link_or_unverified(&entry) || !is_within_root(root, &candidate) {
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let Ok(metadata) = entry.metadata() else {
+            complete = false;
+            continue;
+        };
+        if metadata.is_symlink() {
             continue;
         }
-        if candidate.is_dir() {
-            if !is_excluded_dir(&candidate) {
-                files.extend(walk_files_from(root, &candidate));
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x0400 != 0 {
+                continue;
             }
-        } else {
+        }
+        let candidate = entry.path();
+        if metadata.is_dir() && is_excluded_dir(&candidate) {
+            continue;
+        }
+        if !is_within_root(root, &candidate) {
+            complete = false;
+        } else if metadata.is_dir() {
+            complete &= walk_files_from(root, &candidate, files);
+        } else if metadata.is_file() {
             files.push(candidate);
+        } else {
+            complete = false;
         }
     }
-    files
+    complete
 }
 
 pub(crate) fn find_files(path: &Path, extension: &str) -> Vec<std::path::PathBuf> {
@@ -827,37 +547,11 @@ pub(crate) fn find_files(path: &Path, extension: &str) -> Vec<std::path::PathBuf
         .collect()
 }
 
-fn find_dotfiles(root: &Path, names: &[&str]) -> Vec<std::path::PathBuf> {
-    find_dotfiles_from(root, root, names)
-}
-
-fn find_dotfiles_from(root: &Path, path: &Path, names: &[&str]) -> Vec<std::path::PathBuf> {
-    let mut files = Vec::new();
-    let Ok(entries) = fs::read_dir(path) else {
-        return files;
-    };
-    for entry in entries.flatten() {
-        let candidate = entry.path();
-        if is_link_or_unverified(&entry) || !is_within_root(root, &candidate) {
-            continue;
-        }
-        if candidate.is_dir() {
-            if !is_excluded_dir(&candidate) {
-                files.extend(find_dotfiles_from(root, &candidate, names));
-            }
-        } else if candidate
-            .file_name()
-            .is_some_and(|name| names.contains(&name.to_string_lossy().as_ref()))
-        {
-            files.push(candidate);
-        }
-    }
-    files
-}
-
 // === EXPORT: MARKDOWN ===
 
-fn generate_markdown(findings: &[Finding], scopes: &[String]) -> String {
+fn generate_markdown(result: &ScanResult) -> String {
+    let findings = &result.findings;
+    let scopes = &result.detected_scopes;
     let mut report = String::new();
 
     report.push_str("# Security Audit Report\n\n");
@@ -872,11 +566,12 @@ fn generate_markdown(findings: &[Finding], scopes: &[String]) -> String {
             scopes.join(", ")
         }
     ));
-    report.push_str("**Rule coverage:** common and stack-specific heuristic checks; excluded dependency/build/report directories; results are not proof of complete security.\n\n");
-
-    let high = findings.iter().filter(|f| f.severity == "HIGH").count();
-    let medium = findings.iter().filter(|f| f.severity == "MEDIUM").count();
-    let low = findings.iter().filter(|f| f.severity == "LOW").count();
+    report.push_str("\n**Rule coverage:**\n\n");
+    for line in coverage::lines(result) {
+        report.push_str(&format!("- {line}\n"));
+    }
+    report.push('\n');
+    let (high, medium, low) = (result.high, result.medium, result.low);
 
     report.push_str("## Summary\n\n");
     report.push_str(&format!("- HIGH: {}\n", high));
@@ -911,7 +606,9 @@ fn generate_markdown(findings: &[Finding], scopes: &[String]) -> String {
 
 // === EXPORT: PDF ===
 
-fn generate_pdf(findings: &[Finding], output_path: &Path, scopes: &[String]) -> Result<(), String> {
+fn generate_pdf(result: &ScanResult, output_path: &Path) -> Result<(), String> {
+    let findings = &result.findings;
+    let scopes = &result.detected_scopes;
     let (doc, page, layer) =
         PdfDocument::new("Security Audit Report", Mm(210.0), Mm(297.0), "Report");
     let mut current_layer = doc.get_page(page).get_layer(layer);
@@ -979,14 +676,16 @@ fn generate_pdf(findings: &[Finding], output_path: &Path, scopes: &[String]) -> 
         9.0,
     );
     write(&format!("Total Findings: {}", findings.len()), 9.0);
-    let high = findings.iter().filter(|f| f.severity == "HIGH").count();
-    let medium = findings.iter().filter(|f| f.severity == "MEDIUM").count();
-    let low = findings.iter().filter(|f| f.severity == "LOW").count();
+    let (high, medium, low) = (result.high, result.medium, result.low);
     write("Summary", 11.0);
     write(
         &format!("HIGH: {high}  |  MEDIUM: {medium}  |  LOW: {low}"),
         9.0,
     );
+    write("Rule coverage", 11.0);
+    for line in coverage::lines(result) {
+        write(&line, 9.0);
+    }
     if findings.is_empty() {
         write("No findings detected by evaluated rules", 11.0);
         write("Heuristic checks do not prove complete security.", 9.0);
@@ -1019,14 +718,10 @@ fn generate_pdf(findings: &[Finding], output_path: &Path, scopes: &[String]) -> 
 
 // === EXPORT: DOCX ===
 
-fn generate_docx(
-    findings: &[Finding],
-    output_path: &Path,
-    scopes: &[String],
-) -> Result<(), String> {
-    let high = findings.iter().filter(|f| f.severity == "HIGH").count();
-    let medium = findings.iter().filter(|f| f.severity == "MEDIUM").count();
-    let low = findings.iter().filter(|f| f.severity == "LOW").count();
+fn generate_docx(result: &ScanResult, output_path: &Path) -> Result<(), String> {
+    let findings = &result.findings;
+    let scopes = &result.detected_scopes;
+    let (high, medium, low) = (result.high, result.medium, result.low);
 
     let doc = Docx::new()
         .add_paragraph(
@@ -1081,6 +776,12 @@ fn generate_docx(
         )
         .add_paragraph(Paragraph::new());
 
+    let mut doc = doc.add_paragraph(
+        Paragraph::new().add_run(Run::new().add_text("Rule coverage").bold().size(28)),
+    );
+    for line in coverage::lines(result) {
+        doc = doc.add_paragraph(Paragraph::new().add_run(Run::new().add_text(line).size(18)));
+    }
     let doc = if findings.is_empty() {
         doc.add_paragraph(
             Paragraph::new().add_run(

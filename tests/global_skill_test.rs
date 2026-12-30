@@ -28,6 +28,14 @@ impl Drop for Home {
     }
 }
 
+const SKILLS: [&str; 5] = [
+    "snipe-code",
+    "snipe-code-audit",
+    "snipe-code-triage",
+    "snipe-code-verify",
+    "snipe-code-quality",
+];
+
 #[test]
 fn preview_install_and_collision_for_supported_agents() {
     let home = Home::new();
@@ -62,6 +70,82 @@ fn preview_install_and_collision_for_supported_agents() {
 }
 
 #[test]
+fn preview_reports_installed_state_without_changing_it() {
+    let home = Home::new();
+    let preview = || String::from_utf8(home.run(&["skill", "claude"]).stdout).unwrap();
+    assert!(preview().contains("Status: not installed"));
+    assert!(home.run(&["skill", "claude", "--install"]).status.success());
+    assert!(preview().contains("Status: matches this version"));
+    let file = home.0.join(".claude/skills/snipe-code/SKILL.md");
+    fs::write(&file, "older private notes").unwrap();
+    let text = preview();
+    assert!(text.contains("Status: differs from this version"));
+    assert!(!text.contains("older private notes"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "older private notes");
+}
+
+/// Skills must cover the offline commands and must not name commands that do not exist.
+#[test]
+fn skill_text_tracks_the_cli_commands() {
+    const COMMANDS: &[&str] = &[
+        "new",
+        "analyze",
+        "audit",
+        "scan",
+        "inventory",
+        "issues",
+        "dashboard",
+        "advisory",
+        "quality",
+        "qa",
+        "export",
+        "history",
+        "skill",
+        "verify",
+        "help",
+        "version",
+        "faq",
+    ];
+    let templates = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+    let mut files = vec![templates.join("global-snipe-code-skill.md")];
+    for entry in fs::read_dir(templates.join("skills")).unwrap() {
+        files.push(entry.unwrap().path());
+    }
+    let skill: String = files
+        .iter()
+        .map(|file| fs::read_to_string(file).unwrap())
+        .collect();
+    for command in [
+        "scan",
+        "inventory",
+        "history",
+        "issues",
+        "dashboard",
+        "quality",
+        "qa",
+        "export",
+    ] {
+        assert!(
+            skill.contains(&format!("snipe-code {command}")),
+            "missing {command}"
+        );
+    }
+    for required in ["--gate source", "unknown", "--cyclonedx", "sarif"] {
+        assert!(skill.contains(required), "missing {required}");
+    }
+    for entry in fs::read_dir(templates.join("ai-tools/content")).unwrap() {
+        files.push(entry.unwrap().path());
+    }
+    for file in files {
+        let text = fs::read_to_string(&file).unwrap();
+        for rest in text.split("`snipe-code ").skip(1) {
+            let command = rest.split([' ', '`', '\n', '\r']).next().unwrap();
+            assert!(COMMANDS.contains(&command), "{}: {command}", file.display());
+        }
+    }
+}
+
+#[test]
 fn invalid_arguments_never_write() {
     let home = Home::new();
     for args in [
@@ -85,7 +169,24 @@ fn existing_directory_is_not_modified() {
     let dir = home.0.join(Path::new(".claude/skills/snipe-code"));
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("other"), "keep").unwrap();
-    assert!(!home.run(&["skill", "claude", "--install"]).status.success());
+    // The existing directory is left alone; the other focused skills still install.
+    assert!(home.run(&["skill", "claude", "--install"]).status.success());
     assert_eq!(fs::read_to_string(dir.join("other")).unwrap(), "keep");
     assert!(!dir.join("SKILL.md").exists());
+    for name in &SKILLS[1..] {
+        let file = home.0.join(".claude/skills").join(name).join("SKILL.md");
+        let text = fs::read_to_string(file).unwrap().replace("\r\n", "\n");
+        assert!(text.starts_with(&format!("---\nname: {name}\ndescription: ")));
+        assert!(text.contains("## Rules for every task"), "{name}");
+        // An unquoted ": " in a YAML value makes the frontmatter invalid.
+        let description = text.lines().nth(2).unwrap();
+        assert!(
+            !description["description: ".len()..].contains(": "),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        home.run(&["skill", "claude", "--install"]).status.code(),
+        Some(3)
+    );
 }
