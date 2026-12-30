@@ -578,7 +578,15 @@ fn test_no_home_directory_agent_config_is_created_or_modified() {
 
     let tools = ai_tools::load().unwrap();
     let all: Vec<String> = ai_tools::ids(&tools);
-    let config = config_for("app", all);
+    let plan = ai_tools::plan(&tools, &all).unwrap();
+    assert!(!plan.artifacts.is_empty());
+    // A developer may already have global skills at some of these paths.
+    let absent: Vec<_> = plan
+        .artifacts
+        .iter()
+        .filter(|artifact| !home.join(&artifact.path).exists())
+        .collect();
+    let config = config_for("app", all.clone());
     generator::generate(&config, false).unwrap();
 
     let after = snapshot(&home);
@@ -599,9 +607,7 @@ fn test_no_home_directory_agent_config_is_created_or_modified() {
 
     // The same property stated directly: every artifact the registry can write is
     // project-relative, so none of them may exist under the home directory.
-    let plan = ai_tools::plan(&tools, &ai_tools::ids(&tools)).unwrap();
-    assert!(!plan.artifacts.is_empty());
-    for artifact in &plan.artifacts {
+    for artifact in absent {
         assert!(
             !home.join(&artifact.path).exists(),
             "{} must never be written under the home directory",

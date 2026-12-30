@@ -165,7 +165,7 @@ def open_action(index, title):
     expect('Up/Down choose')
     send(DOWN if index > current else UP, abs(index - current))
     current = index
-    expect('> SNIPE-CODE', title)
+    expect('> Actions', title)
     send(ENTER)
 
 
@@ -257,7 +257,8 @@ try:
     done(0, 'issues audit')
 
     open_action(4, 'Dashboard')
-    send('scan.json')
+    # The exported file name is already filled in.
+    expect('scan.json')
     send(DOWN)
     send('report.html')
     send(ENTER)
@@ -333,6 +334,13 @@ try:
     open_action(26, 'Version')
     done(0, 'version')
 
+    send(ESC)
+    send('?')
+    expect('Where to start', 'Esc close')
+    send(ESC)
+    send('/')
+    send('faq')
+    expect('Search: faq', 'Common questions.')
     send(ESC)
     send('q')
     deadline = time.monotonic() + 10

@@ -4,28 +4,108 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 
-A Rust CLI that scaffolds projects, reads an existing codebase, and audits it for
-security risks. Core scaffolding and analysis do not require an AI service or API key.
-Verification runs external project commands, which may access the network.
+SNIPE-CODE is a command-line tool for developers. It can:
 
-This checkout is version `0.6.1`. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+- create a new project (Next.js, Vue, NestJS, Laravel, Go, Spring Boot, .NET and more)
+- explain what an existing project is made of
+- look for security problems such as hardcoded secrets and SQL built from strings
+- list dependencies, check quality metrics, and run the project's own tests
+- keep a local record of findings so you can assign and follow them up
 
-Distribution status checked 2026-11-23: GitHub release `v0.6.0` is published with
-no binary assets, and `v0.6.1` is not published yet, so the latest-release installers
-cannot install a `0.6` version until the release job publishes archives. Check the
-[release assets](https://github.com/athallaarl66/Snipe-code/releases) before using an
-installer, or use the local build below. The newest crate on crates.io is `0.5.3`;
-the container's `v0.5.3` tag was checked on 2026-10-21.
+It works offline and needs no account or API key. Its security checks are heuristics:
+a clean result does not prove that a project is safe.
+
+![SNIPE-CODE full-screen interface](assets/tui-demo.gif)
+
+[Install](#install) · [First steps](#first-steps) · [Interface tutorial](#tutorial-the-full-screen-interface) ·
+[Export a report](#tutorial-export-a-report) ·
+[AI agent tutorial](#tutorial-use-it-from-your-ai-agent) · [All commands](#commands)
+
+The current version is `0.7.0`; see [CHANGELOG.md](CHANGELOG.md).
 
 ## Install
 
-### Shell installer
+Pick one. Every option gives you the same tool.
 
-The no Rust toolchain channel requires a release with the matching archive and
-checksum. By default it reads the latest release; while the `0.6` releases have no
-assets, use [Build from source](#build-from-source) instead. When assets are
-available, download the script into the current directory, inspect it, then run that
-same file.
+| Option | Good when | Needs |
+| --- | --- | --- |
+| [1. Ask an AI agent](#1-ask-an-ai-agent) | you use Claude Code, Codex, OpenCode or similar | an agent that can run commands |
+| [2. Download the zip or tar.gz](#2-download-the-zip-or-targz) | you want to do it by hand | nothing |
+| [3. Install script](#3-install-script) | you want one script to do it | a terminal |
+| [4. cargo install](#4-cargo-install) | you already use Rust | Rust |
+| [5. Build from source](#5-build-from-source) | you want changes that are not released yet | Rust toolchain and Git |
+| [6. Container](#6-container) | you prefer not to install anything | Docker |
+
+### 1. Ask an AI agent
+
+Paste this into your agent. Read the commands it proposes before you approve them.
+
+```text
+Install SNIPE-CODE from https://github.com/athallaarl66/Snipe-code.
+Read the Install section of its README first. Build from source if Rust is
+available, otherwise download the release archive for my operating system and
+check its SHA-256 file. Put the binary in a folder on my PATH. Show me each
+command before running it, then run "snipe-code version" to confirm.
+```
+
+### 2. Download the zip or tar.gz
+
+Open the [releases page](https://github.com/athallaarl66/Snipe-code/releases/latest)
+and download the file for your computer:
+
+| Computer | File ends with |
+| --- | --- |
+| Windows (64-bit) | `x86_64-pc-windows-msvc.zip` |
+| Linux (64-bit) | `x86_64-unknown-linux-gnu.tar.gz` |
+| Mac with Apple silicon | `aarch64-apple-darwin.tar.gz` |
+| Mac with Intel | `x86_64-apple-darwin.tar.gz` |
+
+Each file has a matching `.sha256` file for checking the download.
+
+**Windows**, in PowerShell, from the folder you downloaded into:
+
+```powershell
+$zip = "snipe-code-v0.7.0-x86_64-pc-windows-msvc.zip"
+$dir = "$env:LOCALAPPDATA\Programs\snipe-code"
+
+# Compare this with the text inside the .sha256 file
+(Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+
+Expand-Archive $zip -DestinationPath $dir -Force
+# The zip holds a subfolder; move its files up
+Copy-Item "$dir\stage-*\*" $dir -Force
+Remove-Item "$dir\stage-*" -Recurse
+
+# Add the folder to your PATH, once
+$path = [Environment]::GetEnvironmentVariable("Path", "User")
+if ($path -notlike "*$dir*") {
+  [Environment]::SetEnvironmentVariable("Path", "$path;$dir", "User")
+}
+```
+
+Open a new terminal and run `snipe-code version`. You can also extract the zip with
+File Explorer (right-click, **Extract All**); `snipe-code.exe` is inside the
+`stage-x86_64-pc-windows-msvc` folder.
+
+**Linux and macOS:**
+
+```bash
+file=snipe-code-v0.7.0-x86_64-unknown-linux-gnu.tar.gz   # use your file name
+sha256sum "$file"        # on macOS: shasum -a 256 "$file"
+mkdir -p ~/.local/bin
+tar -xzf "$file" -C ~/.local/bin ./snipe-code
+~/.local/bin/snipe-code version
+```
+
+If `snipe-code` is not found afterwards, add `export PATH="$HOME/.local/bin:$PATH"`
+to your shell profile. macOS may block a downloaded binary; if you have checked the
+file and trust it, run `xattr -d com.apple.quarantine ~/.local/bin/snipe-code`.
+
+### 3. Install script
+
+This needs no Rust toolchain. The script downloads the release, checks its SHA-256
+checksum (and its cosign signature when
+`cosign` is installed), then copies the binary. Read it before running it.
 
 Linux and macOS:
 
@@ -43,116 +123,256 @@ Get-Content .\install.ps1
 .\install.ps1
 ```
 
-If PowerShell blocks scripts under its execution policy, review the policy and script;
-do not bypass it blindly. The source-build EXE below does not require running the installer.
+It installs to `~/.local/bin`, or `%LOCALAPPDATA%\Programs\snipe-code` on Windows,
+and prints a PATH hint. `SNIPE_INSTALL_VERSION` and `SNIPE_INSTALL_DIR` change the
+version and folder. If PowerShell blocks the script, use option 2.
 
-The installer downloads the release archive to a temporary directory, checks the
-published SHA-256 checksum, checks the cosign bundle when `cosign` is installed, and
-only then moves the binary into place. Nothing is piped into a shell. If the download
-fails or a check does not pass, it exits non-zero, says why, and leaves no partial
-binary behind. Default destination is `~/.local/bin` on POSIX and
-`%LOCALAPPDATA%\Programs\snipe-code` on Windows; both print a PATH hint. Override with
-`SNIPE_INSTALL_VERSION`, `SNIPE_INSTALL_DIR`, and `SNIPE_RELEASE_BASE_URL`.
-
-### cargo install
-
-The published crate is version 0.5.3:
+### 4. cargo install
 
 ```bash
 cargo install snipe-code --locked
 ```
 
-The `--locked` flag is required here too. A plain `cargo install snipe-code` re-resolves
-dependencies and stops on the yanked `zip` release that `docx-rs` needs.
+Keep `--locked`. Without it the dependency versions are resolved again and the
+install fails on a withdrawn `zip` release.
 
-### Container image
+### 5. Build from source
 
-Published at GitHub Container Registry, with tags `v0.5.3` and `latest`:
+With Rust installed, one command builds the newest code:
 
 ```bash
-docker run --rm -v "$PWD:/work" -w /work ghcr.io/athallaarl66/snipe-code:latest audit . --export md
+cargo install --git https://github.com/athallaarl66/Snipe-code --locked snipe-code
 ```
 
-The image has not been run on this machine. Build from source if you want to test the
-binary from your own checkout.
-
-### Build from source
+Or clone first if you want the source:
 
 ```bash
 git clone https://github.com/athallaarl66/Snipe-code.git
 cd Snipe-code
-cargo build --release
-```
-
-For a release asset 404, build the desired checkout locally instead; the installer
-does not fall back automatically. If the repository is already cloned and
-`cargo build --release` succeeded, do not clone or rebuild again. Building requires a
-Rust toolchain and may need network access for dependencies.
-
-The binary lands in `target/release/snipe-code` (`.exe` on Windows). Copy it if
-needed, but the destination must support the binary's platform and runtime dependencies.
-`target/` can reach hundreds of megabytes; after copying the binary, `cargo clean`
-removes build artifacts.
-
-Cargo does not put that binary on `PATH`, so typing `snipe-code` in a fresh shell
-still fails with `'snipe-code' is not recognized as an internal or external command`.
-Run it by path from the checkout:
-
-```powershell
-./target/release/snipe-code.exe --version
-./target/release/snipe-code.exe faq
-```
-
-PowerShell needs an explicit path to run an executable outside PATH. For a path with
-spaces, use the call operator: `& "C:/path with spaces/snipe-code.exe"`. The relative
-path above only works from the checkout root.
-
-```bash
-./target/release/snipe-code faq
-```
-
-`cargo run --release -- faq` does the same thing without leaving the source tree. To
-type `snipe-code` from any directory, install the local build:
-
-```bash
 cargo install --path . --locked
 ```
 
-That copies the binary into `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows),
-which the Rust installer already adds to `PATH`, so a new shell resolves `snipe-code`.
-If it still is not recognized, add that directory to `PATH` yourself. The `--locked`
-flag is required: a plain `cargo install --path .` re-resolves dependencies, finds the
-`zip` releases its `docx-rs` dependency needs yanked upstream, and stops with
-`failed to select a version for the requirement`. `--locked` resolves from the
-repository's `Cargo.lock` instead and succeeds. Like any `cargo install`, it takes a snapshot: re-run it after changing
-the code, or keep using `cargo run`.
+The binary goes to `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows), which the
+Rust installer adds to your PATH. To try it without installing, run
+`cargo run --release`. To update later, run `git pull` and the install command again
+with `--force`.
 
-### First manual check on a disposable project
+### 6. Container
 
-In PowerShell, from the checkout root, point the built EXE at a separate test
-project. Replace the example path with an existing disposable project directory;
-these commands do not create it:
-
-```powershell
-$exe = (Resolve-Path ./target/release/snipe-code.exe).Path
-$project = "C:/path/to/disposable-project"
-& $exe --version
-& $exe analyze $project
-& $exe scan $project
+```bash
+docker run --rm -v "$PWD:/work" -w /work ghcr.io/athallaarl66/snipe-code:latest scan .
 ```
-
-Confirm the version prints, analysis includes project structure and Limits, and the
-scan finishes; review findings and coverage limits rather than treating no findings as
-proof of safety. `analyze` is read-only; `scan` does not save history without
-`--save`. To run from inside the test project, use `Set-Location $project` and the
-same `& $exe analyze .` or `& $exe scan .` commands. Do not start with `audit` or
-`verify`: audit writes reports, while verify executes project commands that may write
-files, reach the network, or access databases.
 
 ### Uninstall
 
-Delete the binary the installer placed, or run `cargo uninstall snipe-code` if you
-installed through cargo. No registry keys or system files are touched.
+Delete the binary you copied, or run `cargo uninstall snipe-code`. Saved scan history
+stays in the folder described under [history](#audit-security-scan).
+
+## First steps
+
+Go to a project folder and run:
+
+```bash
+snipe-code
+```
+
+This opens a full-screen interface. Choose an action on the left, fill the fields on
+the right, and press Enter or click **Run**. Press `?` for the guide.
+
+The same things work as plain commands:
+
+```bash
+snipe-code analyze .          # what is in this project
+snipe-code scan .             # look for security problems, changes nothing
+snipe-code new --dry-run      # preview a new project
+snipe-code help               # everything else
+```
+
+To let your AI agent use the tool, install its instructions once:
+
+```bash
+snipe-code skill claude --install   # or codex, opencode, hermes, cursor, ...
+```
+
+Then ask the agent, for example, "use snipe-code to check this project". See
+[Global AI skill](#global-ai-skill) for every agent.
+
+`verify` runs your project's own commands and `audit` writes files into it, so read
+[what each command writes](#where-each-command-runs-and-what-it-writes) before using
+those two.
+
+## Tutorial: the full-screen interface
+
+The recording at the top of this page uses a small sample project with a hardcoded key, a SQL query built from
+user input, and an unsafe `v-html`. To follow along, open a terminal in your own project
+and run `snipe-code`.
+
+1. **Look around.** Choose **Analyze** and press Enter twice. You see the languages,
+   structure and dependencies. Nothing is changed.
+2. **Scan.** Press Esc to go back to the action list, then `/`, type `scan` and press
+   Enter. Move to **Save to history**, press Right to set it to `yes`, then press Enter.
+3. **Read the findings.** Up and Down move through them. The panel below shows the file,
+   line and description of the selected one.
+4. **Open the history.** Press Esc, choose **List saved scans**, press Enter, then press
+   Enter on your scan. Its IDs are now filled into the other forms.
+5. **Track the findings.** Choose **Sync a saved scan** and run it. Then run
+   **List issues**. Press Enter on an issue to reuse its ID in **Assign owner**,
+   **Start work** or **Mark false positive**.
+6. **Fix and check again.** After fixing the code, scan with **Save to history** and
+   sync the new scan. Issues whose finding is gone become `verified` when the two
+   scans can be compared.
+
+Press `q` in the action list to quit.
+
+| Key or action | What it does |
+| --- | --- |
+| Up, Down | Move |
+| Enter | Open an action, run it, or pick a result row |
+| Left, Right | Change a choice |
+| `/` | Search the actions |
+| Esc | Go back, or cancel a running command |
+| `q`, Ctrl+C | Quit |
+| Mouse | Click actions, fields and **Run**; scroll with the wheel |
+
+### What every action is for
+
+Most people only need **Analyze**, **Scan** and, to follow findings up, **List saved
+scans**, **Sync a saved scan** and **List issues**. The rest can wait until you need it.
+The interface shows the same two lines above each form.
+
+| Group | Action | Use it to | Result |
+| --- | --- | --- | --- |
+| Project | New project wizard | Start a new project from a template | A new folder here |
+| Project | Analyze | Learn what a project is made of | Text on screen |
+| Project | Inventory and SBOM | List the libraries a project uses | Text on screen |
+| Security | Scan | Find security problems in the code | Table on screen |
+| Security | Dashboard (HTML) | Make a report to open in a browser | The HTML file you name |
+| Security | Export report | Make a PDF, Word, Markdown or SARIF | Folder you name |
+| Security | Legacy audit (writes) | Old scan. Writes into your project | Project folder |
+| Quality | Verify (runs commands) | Run your tests and build. Asks first | Terminal |
+| Quality | Quality metrics gate | Check code against your own limits | Text on screen |
+| Quality | QA test plan | Draft test cases from requirements | Text or new file |
+| History | List saved scans | See the scans you saved | Table on screen |
+| History | Show a scan | Open one saved scan | Table on screen |
+| History | Export scan JSON | Needed before Dashboard or Export | JSON file |
+| History | Delete project: preview | See what deleting would remove | Text on screen |
+| History | Delete project: confirm | Delete saved scans for good | Text on screen |
+| Issues | Sync a saved scan | Turn findings into a to-do list | List issues |
+| Issues | List issues | See what still needs fixing | Table on screen |
+| Issues | Overdue check | See what is past its deadline | Table or text on screen |
+| Issues | Assign owner | Say which team fixes an issue | List issues |
+| Issues | Start work | Mark that someone is fixing it | List issues |
+| Issues | Record exception | Accept a risk until a date | Decision history |
+| Issues | Mark false positive | Dismiss a wrong finding for a while | Decision history |
+| Issues | Decision history | See who decided what, and when | Text or table on screen |
+| Help | Install AI skills | Teach your AI agent this tool | Agent skill folder |
+| Help | Help | Command reference | Text on screen |
+| Help | FAQ | Common questions | Text on screen |
+| Help | Version | Installed version | Text on screen |
+
+### Where to see the results
+
+| Result | In the interface | As a command | Saved where |
+| --- | --- | --- | --- |
+| Findings of a scan | **Scan** shows a table | `snipe-code scan .` | nowhere, unless you save it |
+| Saved scans | **List saved scans**, **Show a scan** | `snipe-code history list` | local database |
+| Issues, owners, deadlines | **List issues**, **Decision history** | `snipe-code issues list` | local database |
+| Web page report | **Export scan JSON**, then **Dashboard (HTML)** | see below | the HTML file you name |
+| PDF, Word, Markdown, SARIF | **Export scan JSON**, then **Export report** | `snipe-code export` | the folder you name |
+
+To get a report you can open in a browser:
+
+```bash
+snipe-code scan . --save
+snipe-code history list                                   # copy the run ID
+snipe-code history export <run-id> --output scan.json
+snipe-code dashboard scan.json --output report.html
+```
+
+Then open `report.html` yourself, for example by double-clicking it. It works without
+a server or internet. It shows the findings of that scan, not the owners or status of
+issues; see those with **List issues**.
+
+The local database is in `%LOCALAPPDATA%\snipe-code` on Windows,
+`~/Library/Application Support/snipe-code` on macOS and `~/.local/share/snipe-code`
+on Linux. It stays on your computer and is not shared with teammates.
+
+## Tutorial: export a report
+
+A report is made from a saved scan, in two steps: copy the scan to a JSON file, then
+turn that file into the format you want.
+
+In the interface:
+
+1. Run **Scan** with **Save to history** set to `yes`.
+2. Choose **List saved scans**, press Enter, then press Enter on your scan.
+3. Choose **Export scan JSON**, type a new file name such as `scan.json`, press Enter.
+4. For a web page: choose **Dashboard (HTML)**, type `report.html` as the new HTML
+   file, press Enter. Then open that file in a browser.
+5. For documents: choose **Export report**, set the format to any of
+   `md,pdf,docx,sarif`, type an output folder that already exists (`.` is the
+   current folder), press Enter.
+
+The scan JSON file name is filled in for you in steps 4 and 5.
+
+The same with commands:
+
+```bash
+snipe-code scan . --save
+snipe-code history list                                  # copy the run ID
+snipe-code history export <run-id> --output scan.json
+snipe-code dashboard scan.json --output report.html
+mkdir reports
+snipe-code export scan.json --format md,pdf,docx,sarif --output reports
+```
+
+Existing files are never overwritten: delete the old report or choose another name or
+folder. In Windows PowerShell 5.1, do not create the JSON with `scan --json > file`,
+because `>` writes UTF-16 there. Use `history export` as above.
+
+## Using it offline
+
+SNIPE-CODE itself does not send your code anywhere.
+
+| Works without internet | Needs or may use internet |
+| --- | --- |
+| Analyze, Inventory, Scan, Quality, QA plan | `advisory refresh` (sends package names and versions to OSV) |
+| History, Issues, Dashboard, Export | **Verify**, because your project commands such as `npm install` run |
+| New project (the files), Install AI skills | Installing the dependencies of a new project |
+
+To check dependencies for known problems, run `snipe-code advisory refresh . --cache
+advisories --yes` once while online. After that, `snipe-code scan . --snapshot
+advisories` works offline for seven days. This covers npm packages only.
+
+## Tutorial: use it from your AI agent
+
+The skills are instructions that teach your agent to run `snipe-code` and to read its
+results honestly. Your agent still asks before anything with side effects, according to
+its own settings.
+
+1. Install SNIPE-CODE with one of the options above.
+2. Install the skills for your agent:
+
+   ```bash
+   snipe-code skill claude --install
+   ```
+
+   Replace `claude` with `codex`, `opencode`, `hermes`, `cursor`, `github-copilot`,
+   `windsurf`, `antigravity` or `gemini-cli`. Hermes also needs `HERMES_HOME`; see
+   [Global AI skill](#global-ai-skill).
+3. Start a new session of the agent so that it finds the skills.
+4. Open your project and ask in plain words:
+
+| You want to | Say something like | Skill used |
+| --- | --- | --- |
+| Understand a project | "Use snipe-code to explain this project" | `snipe-code` |
+| Check security | "Use snipe-code-audit to scan this project and show the high findings" | `snipe-code-audit` |
+| Follow up findings | "Use snipe-code-triage to turn the last scan into issues" | `snipe-code-triage` |
+| Run tests | "Use snipe-code-verify to run the tests. Show me the commands first" | `snipe-code-verify` |
+| Check dependencies or quality | "Use snipe-code-quality to list the dependencies" | `snipe-code-quality` |
+
+In Claude Code you can also type `/snipe-code-audit` and so on. To update the skills
+after upgrading, delete the `snipe-code*` skill folders and install again.
 
 ## Commands
 
@@ -172,6 +392,10 @@ Press Enter on a row to copy its IDs into the matching fields.
 
 Keys: Up/Down move, Enter opens or runs, Left/Right change a choice, Ctrl+U clears a
 field, Tab reaches the output, Esc goes back, `q` in the action list or Ctrl+C quits.
+Press `/` to search the actions. The mouse also works: click an action, a field or
+**Run**, click a result row twice to reuse its IDs, and scroll with the wheel. In most
+terminals, hold Shift while dragging to select text. A running command shows a spinner
+and Esc cancels it, which can leave partial output.
 Each run shows the equivalent command and its exit code. `new`, `verify` and legacy
 `audit` switch to the normal terminal so their own prompts and approvals apply.
 `advisory refresh` uses the network and stays command-line only. With no interactive

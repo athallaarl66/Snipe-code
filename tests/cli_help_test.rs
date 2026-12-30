@@ -122,7 +122,7 @@ fn help_describes_launcher_and_verification_reports_in_english() {
     }
 
     let (help, _) = run(&["help"]);
-    assert!(help.contains("launcher"), "{help}");
+    assert!(help.contains("full-screen"), "{help}");
     assert!(help.contains("audit writes"), "{help}");
     let (verify, _) = run(&["help", "verify"]);
     for expected in [
